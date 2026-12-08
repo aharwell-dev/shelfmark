@@ -73,9 +73,7 @@ body{background:#2a2a2e;font-family:var(--sans);color:var(--ink);display:flex;al
 
 /* Spines */
 .sw{border-radius:3px;position:relative;flex:none;box-shadow:1px 0 1px rgba(0,0,0,.45);overflow:hidden}
-.sw::before,.sw::after{content:"";position:absolute;left:0;right:0;height:3px;background:var(--acc);opacity:.85}
-.sw::before{top:12%}.sw::after{bottom:12%}
-.sw .vt{position:absolute;inset:16% 0;writing-mode:vertical-rl;transform:rotate(180deg);display:block;text-align:start;padding-top:4px;
+.sw .vt{position:absolute;inset:6% 0;writing-mode:vertical-rl;display:flex;justify-content:space-between;align-items:center;gap:3px;padding:0;
   font-weight:700;color:var(--acc);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1}
 
 .btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:14px;border-radius:12px;border:0;font:700 16px var(--sans);cursor:pointer;background:var(--signal);color:#000;transition:transform .1s}
@@ -625,7 +623,8 @@ function boot(){
   if (k==="camera") { S.tab="scan"; render(); openCamera(); return; }
   render();
 }
-boot();
 </script>
+<script src="v2.js"></script>
+<script>boot();</script>
 </body>
 </html>
