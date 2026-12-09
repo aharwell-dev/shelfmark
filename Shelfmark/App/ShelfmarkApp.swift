@@ -14,7 +14,7 @@ struct ShelfmarkApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.signal)
         }
-        .modelContainer(for: [Bookcase.self, Shelf.self, ShelfPhoto.self, Book.self])
+        .modelContainer(for: [Room.self, Cluster.self, Bookcase.self, Shelf.self, ShelfPhoto.self, Book.self])
     }
 }
 
@@ -60,7 +60,10 @@ struct RootView: View {
                 .tag(Router.Tab.settings)
         }
         .background(Theme.ground)
-        .task { await SyncManager.shared.startAutoSync(context: context) }
+        .task {
+            LibraryLayout.ensureDefault(context)
+            await SyncManager.shared.startAutoSync(context: context)
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active: Task { await SyncManager.shared.sync(context: context) }

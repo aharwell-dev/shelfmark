@@ -28,7 +28,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS records_seq ON records (library_id, seq);
 `);
 
-export const KINDS = ["bookcase", "shelf", "photo", "book"];
+export const KINDS = ["room", "cluster", "bookcase", "shelf", "photo", "book"];
 
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const randomToken = () => crypto.randomBytes(32).toString("base64url");
@@ -132,7 +132,7 @@ export function sync(libraryId, since, changes) {
 
 /** All live records of a library, grouped by kind (used for AI search and catalog context). */
 export function snapshot(libraryId) {
-  const out = { bookcase: [], shelf: [], photo: [], book: [] };
+  const out = { room: [], cluster: [], bookcase: [], shelf: [], photo: [], book: [] };
   for (const r of db.prepare("SELECT kind, uid, data FROM records WHERE library_id = ? AND deleted = 0").all(libraryId)) {
     out[r.kind]?.push({ uid: r.uid, ...JSON.parse(r.data) });
   }

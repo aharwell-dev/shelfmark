@@ -12,10 +12,12 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
     @Binding var zoom: CGFloat
     var minZoom: CGFloat
     var maxZoom: CGFloat
-    /// A horizontal position (in content coordinates at the current zoom) to center on.
+    /// A rectangle (in content coordinates at the current zoom) to center on.
     /// Changing `focusToken` performs the scroll.
-    var focusX: CGFloat?
+    var focusRect: CGRect?
     var focusToken: Int = 0
+    /// Changing this zooms so all the content fits on screen.
+    var fitToken: Int = 0
     let content: (CGFloat) -> Content
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -60,7 +62,16 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         }
         if focusToken != c.lastFocusToken {
             c.lastFocusToken = focusToken
-            if let focusX { c.centerHorizontally(on: focusX, in: scrollView) }
+            if let focusRect { c.center(on: focusRect, in: scrollView) }
+        }
+        if fitToken != c.lastFitToken {
+            c.lastFitToken = fitToken
+            let size = scrollView.contentSize, bounds = scrollView.bounds.size
+            if size.width > 0, size.height > 0, bounds.width > 0 {
+                let target = min(max(zoom * min(bounds.width / size.width, bounds.height / size.height) * 0.96, minZoom), maxZoom)
+                // Change the zoom after this update pass; SwiftUI then re-renders at the new size.
+                DispatchQueue.main.async { self.zoom = target }
+            }
         }
     }
 
@@ -77,6 +88,7 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         var renderedZoom: CGFloat = 0
         var pendingAnchor: Anchor?
         var lastFocusToken = 0
+        var lastFitToken = 0
         private var pinchScreenPoint: CGPoint?
 
         init(parent: ZoomableScrollView) { self.parent = parent }
@@ -162,8 +174,10 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
                           screen: screen)
         }
 
-        func centerHorizontally(on x: CGFloat, in scrollView: UIScrollView) {
-            let target = CGPoint(x: x * scrollView.zoomScale - scrollView.bounds.width / 2, y: scrollView.contentOffset.y)
+        func center(on rect: CGRect, in scrollView: UIScrollView) {
+            let s = scrollView.zoomScale
+            let target = CGPoint(x: rect.midX * s - scrollView.bounds.width / 2,
+                                 y: rect.midY * s - scrollView.bounds.height / 2)
             scrollView.setContentOffset(clamped(target, in: scrollView), animated: true)
         }
 
