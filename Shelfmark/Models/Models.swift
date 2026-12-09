@@ -8,6 +8,8 @@ import CoreGraphics
 /// forms the first part of every book's shelf address.
 @Model
 final class Bookcase {
+    /// Stable identifier shared with the Shelfmark server (assigned on first sync).
+    var uid: String = ""
     var name: String
     var code: String
     var room: String
@@ -51,6 +53,7 @@ final class Bookcase {
 /// One shelf within a bookcase, numbered from the top.
 @Model
 final class Shelf {
+    var uid: String = ""
     var number: Int
     var bookcase: Bookcase?
     var lastScanned: Date?
@@ -89,6 +92,7 @@ final class Shelf {
 /// A long shelf may be covered by several photos, ordered left to right.
 @Model
 final class ShelfPhoto {
+    var uid: String = ""
     var order: Int
     @Attribute(.externalStorage) var imageData: Data
     var pixelWidth: Double
@@ -118,6 +122,8 @@ enum CatalogStatus: String, Codable {
 
 @Model
 final class Book {
+    var uid: String = ""
+
     // Identification (from the spine)
     var title: String
     var authorsText: String

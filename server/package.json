@@ -1,0 +1,17 @@
+{
+  "name": "shelfmark-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shelfmark web companion and sync server",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
+    "fast-xml-parser": "^5.12.1"
+  }
+}

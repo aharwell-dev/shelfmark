@@ -162,6 +162,8 @@ struct SettingsView: View {
                     Text("Pick or create a folder in iCloud Drive (for example iCloud Drive › Shelfmark). Backups are saved there and sync to your other devices; the ten most recent are kept. To restore, use Import a library file and choose a backup.")
                 }
 
+                WebCompanionSection()
+
                 Section("About") {
                     LabeledContent("Books", value: "\(books.count)")
                     LabeledContent("Address format", value: "Case–Shelf–Position")
@@ -357,5 +359,86 @@ enum CatalogExport {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Shelfmark-catalog.csv")
         do { try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8); return url }
         catch { return nil }
+    }
+}
+
+/// Pairs this iPhone with a Shelfmark server so the catalog can be searched and edited on the web.
+struct WebCompanionSection: View {
+    @Environment(\.modelContext) private var context
+    @State private var sync = SyncManager.shared
+    @State private var server = SyncManager.shared.serverURL
+    @State private var signupCode = ""
+    @State private var name = SyncManager.shared.libraryName
+    @State private var working = false
+    @State private var message: String?
+    @State private var signIn: (code: String, url: URL?, expires: Date)?
+    @State private var confirmDisconnect = false
+
+    var body: some View {
+        Section {
+            if sync.isConnected {
+                LabeledContent("Server", value: sync.serverURL.replacingOccurrences(of: "https://", with: ""))
+                LabeledContent("Status") {
+                    if sync.isSyncing { ProgressView() }
+                    else if let e = sync.lastError { Text(e).foregroundStyle(.red).font(.caption) }
+                    else if let t = sync.lastSync { Text("Synced \(t.formatted(date: .omitted, time: .shortened))") }
+                    else { Text("Not yet synced") }
+                }
+                Button("Sync now") { Task { await sync.sync(context: context) } }.disabled(sync.isSyncing)
+                Button {
+                    Task {
+                        working = true
+                        defer { working = false }
+                        do { signIn = try await sync.browserSignIn() } catch { message = error.localizedDescription }
+                    }
+                } label: {
+                    Label(working ? "Getting a code…" : "Sign in a browser", systemImage: "laptopcomputer")
+                }
+                if let signIn {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("On your computer, open the web companion and enter:").font(.caption).foregroundStyle(Theme.inkMuted)
+                        Text(signIn.code).font(Theme.mono(34, weight: .black)).foregroundStyle(Theme.signal)
+                        Text("Expires at \(signIn.expires.formatted(date: .omitted, time: .shortened))").font(.caption2).foregroundStyle(Theme.inkMuted)
+                        if let url = signIn.url {
+                            ShareLink(item: url) { Label("Send the sign-in link to your computer", systemImage: "square.and.arrow.up") }
+                                .font(.footnote)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Button("Disconnect this iPhone", role: .destructive) { confirmDisconnect = true }
+            } else {
+                TextField("Server address, e.g. shelfmark.example.org", text: $server)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                TextField("Library name", text: $name)
+                TextField("Signup code (if the server requires one)", text: $signupCode)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button {
+                    Task {
+                        working = true
+                        defer { working = false }
+                        do {
+                            try await sync.connect(server: server, signupCode: signupCode, name: name, context: context)
+                            message = "Connected. Your catalog is uploading; it stays in sync from now on."
+                        } catch { message = error.localizedDescription }
+                    }
+                } label: {
+                    Label(working ? "Connecting…" : "Connect", systemImage: "link")
+                }
+                .disabled(server.trimmingCharacters(in: .whitespaces).isEmpty || working)
+            }
+            if let message { Text(message).font(.caption).foregroundStyle(Theme.inkMuted) }
+        } header: {
+            Text("Web companion")
+        } footer: {
+            Text(sync.isConnected
+                 ? "Your catalog syncs with the server automatically: when the app opens, after every change, and every minute while it's in use. Confirmations and corrections made on the web appear here on the next sync."
+                 : "Connect to a Shelfmark server to search, confirm and correct your catalog in a web browser. See the server's README for how to run one.")
+        }
+        .confirmationDialog("Disconnect from the web companion?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { sync.disconnect(); signIn = nil }
+        } message: {
+            Text("Your catalog stays on this iPhone. The copy on the server is kept until you delete it there.")
+        }
     }
 }

@@ -60,8 +60,15 @@ struct RootView: View {
                 .tag(Router.Tab.settings)
         }
         .background(Theme.ground)
+        .task { SyncManager.shared.startAutoSync(context: context) }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { BackupManager.backUpIfDue(context: context) }
+            switch phase {
+            case .active: Task { await SyncManager.shared.sync(context: context) }
+            case .background:
+                BackupManager.backUpIfDue(context: context)
+                Task { await SyncManager.shared.sync(context: context) }
+            default: break
+            }
         }
         .fullScreenCover(item: $router.reviewShelf) { shelf in
             ReviewModeView(shelf: shelf)

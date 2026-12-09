@@ -38,6 +38,12 @@ You need a Mac with Xcode 15 or later and an iPhone running iOS 17 or later.
 
 The camera does not work in the Simulator. To test there, use **Library** and pick shelf photos you have dragged into the Simulator's Photos app.
 
+## Web companion
+
+`server/` contains the Shelfmark server and web companion: a website where you can search the catalog (by keyword or by asking in your own words), use the visual finding aid, confirm books in review mode, and correct records, from any browser.
+
+The iPhone app connects to it under **Settings › Web companion** and from then on syncs automatically, in both directions. The same screen gives you a six-digit code (or a link) to sign a browser in. See [server/README.md](server/README.md) for running the server on a Mac or hosting it permanently.
+
 ## Notes and limits
 
 - **API key.** The key is stored in the iOS Keychain and sent only to `api.anthropic.com`. That is fine for personal use. Before distributing the app to other people, move the Claude call behind a small server so the key never ships on a device.

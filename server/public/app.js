@@ -1,0 +1,1032 @@
+// Shelfmark web companion. Plain JavaScript, no build step.
+// Data comes from the Shelfmark server, which syncs with the iPhone app.
+
+/* ============================================================
+   State, persistence, API
+   ============================================================ */
+const KINDS = ["bookcase", "shelf", "photo", "book"];
+const LS = { token: "sm.token", cache: "sm.cache", pending: "sm.pending", lib: "sm.library" };
+
+const state = {
+  token: localStorage.getItem(LS.token) || "",
+  library: JSON.parse(localStorage.getItem(LS.lib) || "null"),
+  cursor: 0,
+  records: { bookcase: {}, shelf: {}, photo: {}, book: {} },
+  pending: JSON.parse(localStorage.getItem(LS.pending) || "[]"),
+  health: { claude: false },
+  lastSync: null, syncing: false, syncError: null,
+  catalog: { q: "", mode: "keyword", sort: "call", layout: "list", limit: 200, ask: null, asking: false },
+  finder: { mode: "plan" },
+  review: { index: null, shelf: null },
+};
+
+(function loadCache() {
+  try {
+    const c = JSON.parse(localStorage.getItem(LS.cache) || "null");
+    if (c && c.library === state.library?.libraryId) { state.cursor = c.cursor || 0; state.records = c.records; }
+  } catch {}
+})();
+
+let saveTimer;
+function persist() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(LS.cache, JSON.stringify({ library: state.library?.libraryId, cursor: state.cursor, records: state.records }));
+    } catch { /* storage full: the server remains the source of truth */ }
+    localStorage.setItem(LS.pending, JSON.stringify(state.pending));
+  }, 300);
+}
+
+async function api(path, { method = "GET", body, raw } = {}) {
+  const headers = { Authorization: `Bearer ${state.token}` };
+  if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, { method, headers, body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined });
+  if (res.status === 401 && state.token) { signOut(false); throw new Error("Signed out"); }
+  const isJSON = (res.headers.get("content-type") || "").includes("json");
+  const data = isJSON ? await res.json() : await res.blob();
+  if (!res.ok) throw new Error(data?.error || `Request failed (${res.status})`);
+  return data;
+}
+
+/* ============================================================
+   Sync: push pending edits, pull everything newer than the cursor
+   ============================================================ */
+let syncTimer, syncQueued = false;
+async function sync() {
+  if (!state.token) return;
+  if (state.syncing) { syncQueued = true; return; }
+  state.syncing = true; renderSyncBox();
+  const sending = state.pending.slice();
+  try {
+    const r = await api("/api/sync", { method: "POST", body: { since: state.cursor, changes: sending } });
+    // Drop what we sent (anything edited again meanwhile stays queued).
+    state.pending = state.pending.filter((p) => !sending.some((s) => s.kind === p.kind && s.uid === p.uid && s.updatedAt === p.updatedAt));
+    let touched = r.changes.length > 0;
+    for (const c of r.changes) {
+      if (!KINDS.includes(c.kind)) continue;
+      if (c.deleted) delete state.records[c.kind][c.uid];
+      else state.records[c.kind][c.uid] = { ...c.data, uid: c.uid, _updatedAt: c.updatedAt };
+    }
+    state.cursor = r.cursor;
+    state.lastSync = new Date();
+    state.syncError = null;
+    persist();
+    if (touched) render();
+  } catch (e) {
+    state.syncError = e.message;
+  } finally {
+    state.syncing = false; renderSyncBox();
+    if (syncQueued) { syncQueued = false; sync(); }
+  }
+}
+const scheduleSync = (ms = 500) => { clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms); };
+setInterval(() => { if (document.visibilityState === "visible") sync(); }, 15000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sync(); });
+
+const clean = (rec) => { const { uid, _updatedAt, ...data } = rec; return data; };
+
+/** Local edit: update immediately, queue for the server, sync shortly. */
+function update(kind, uid, patch) {
+  const rec = state.records[kind][uid];
+  if (!rec) return;
+  Object.assign(rec, patch);
+  queue(kind, uid, { data: clean(rec) });
+}
+function removeRecord(kind, uid) {
+  delete state.records[kind][uid];
+  queue(kind, uid, { deleted: true });
+}
+function queue(kind, uid, change) {
+  state.pending = state.pending.filter((p) => !(p.kind === kind && p.uid === uid));
+  state.pending.push({ kind, uid, updatedAt: Date.now(), ...change });
+  persist(); render(); scheduleSync();
+}
+
+/* ============================================================
+   Derived data
+   ============================================================ */
+const all = (kind) => Object.values(state.records[kind]);
+const books = () => all("book");
+const cases = () => all("bookcase").sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+const shelvesOf = (bc) => all("shelf").filter((s) => s.bookcaseUid === bc.uid).sort((a, b) => a.number - b.number);
+const booksOn = (shelf) => books().filter((b) => b.shelfUid === shelf.uid).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+const shelfOf = (b) => state.records.shelf[b.shelfUid];
+const caseOf = (shelf) => shelf && state.records.bookcase[shelf.bookcaseUid];
+const photoOf = (b) => state.records.photo[b.photoUid];
+
+function address(b) {
+  const s = shelfOf(b), c = caseOf(s);
+  return s && c ? `${c.code}-${s.number}-${String(b.position ?? 0).padStart(2, "0")}` : "—";
+}
+function describe(b) {
+  const s = shelfOf(b), c = caseOf(s);
+  if (!s || !c) return "Not yet shelved";
+  return `${c.name}${c.room ? ` in ${c.room}` : ""}, shelf ${s.number} from the top, book ${b.position} from the left`;
+}
+const subjectsOf = (b) => String(b.subjectsText || "").split("|").map((s) => s.trim()).filter(Boolean);
+const statusOf = (b) => b.catalogStatusRaw || "pending";
+const isUnidentified = (b) => !b.title || statusOf(b) === "pending";
+function drawingWidth(b) {
+  const w = Math.max((b.boxX1 ?? 0) - (b.boxX0 ?? 0), 0.004);
+  const p = photoOf(b);
+  return p && p.pixelHeight > 0 ? w * p.pixelWidth / p.pixelHeight : w * 4;
+}
+function shortTitle(t) {
+  let s = t || "Unidentified"; const c = s.search(/[:;]/); if (c > 0) s = s.slice(0, c);
+  for (const a of ["The ", "A ", "An "]) if (s.startsWith(a) && s.length > a.length + 3) s = s.slice(a.length);
+  return s.trim();
+}
+function surname(b) {
+  if (b.authorHeading?.includes(",")) return b.authorHeading.split(",")[0];
+  return (String(b.authorsText || "").split(",")[0] || "").trim().split(" ").pop() || "";
+}
+
+// LC conventions (same rules as the iPhone app and server)
+function normalizeCallNumber(raw) {
+  let s = String(raw || "").toUpperCase().trim().replace(/\s+/g, " ");
+  if (!s) return "";
+  s = s.replace(/^([A-Z]{1,3})\s+(\d)/, "$1$2").replace(/^([A-Z]{1,3}\d+(?:\.\d+)?)\s*\.?\s*([A-Z]\d)/, "$1.$2").replace(/\s\.([A-Z]\d)/g, " $1");
+  return s.trim();
+}
+const classLetters = (c) => (String(c || "").match(/^[A-Za-z]+/) || [""])[0].toUpperCase();
+function callSortKey(call) {
+  const s = normalizeCallNumber(call); if (!s) return "~";
+  const m = s.match(/^([A-Z]+)(\d+(?:\.\d+)?)?(.*)$/); if (!m) return s;
+  return m[1].padEnd(3, " ") + parseFloat(m[2] || "0").toFixed(4).padStart(10, "0") + m[3].replace(/\s/g, "");
+}
+/** Plain ordinal comparison, so books without a call number ("~") sort after every class. */
+const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+function normalizeSubjects(list) {
+  const seen = new Set();
+  return list.map((h) => h.replace(/[—–]/g, " -- ").replace(/\s*--\s*/g, " -- ").replace(/^[\s.;,]+|[\s.;,]+$/g, ""))
+    .filter((h) => h && !seen.has(h.toLowerCase()) && seen.add(h.toLowerCase()));
+}
+function labelLines(c) {
+  const m = normalizeCallNumber(c).match(/^([A-Z]+)(\d+(?:\.\d+)?)(\.[A-Z]\d+)?\s*(.*)$/);
+  if (!m) return c ? [c] : [];
+  return [m[1], m[2], m[3] || "", ...m[4].split(" ")].filter(Boolean);
+}
+const searchBlob = (b) => [b.title, b.subtitle, b.authorsText, b.authorHeading, b.spineText, b.publisher, b.edition, b.year,
+  b.isbn, b.lccn, b.lcCallNumber, b.subjectsText, address(b), b.notes].join(" ").toLowerCase();
+
+/** Applies a catalog record from the server to a book, the same way the iPhone app does. */
+function applyRecord(b, r) {
+  const authoritative = !!r.lcCallNumber && !/proposed/i.test(r.callNumberSource || "");
+  return {
+    title: r.title || b.title, subtitle: r.subtitle || "", authorsText: r.authors?.length ? r.authors.join(", ") : b.authorsText,
+    authorHeading: r.authorHeading || "", publisher: r.publisher || b.publisher, edition: r.edition || "", publicationPlace: r.place || "",
+    year: r.year || "", isbn: r.isbn || "", lccn: r.lccn || "", lcCallNumber: r.lcCallNumber || "", lcClass: classLetters(r.lcCallNumber),
+    callNumberSource: r.callNumberSource || "", subjectsText: (r.subjects || []).join(" | "), catalogSource: (r.sources || []).join(" + "),
+    catalogURL: r.catalogURL || "", catalogStatusRaw: authoritative ? "matched" : "partial",
+  };
+}
+
+/* ============================================================
+   Small rendering helpers
+   ============================================================ */
+const $ = (s, root = document) => root.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const badge = (a, lg) => `<span class="badge${lg ? " lg" : ""}">${String(a).split("-").map((p) => `<span>${esc(p)}</span>`).join("")}</span>`;
+const lum = (hex) => { const v = parseInt(String(hex || "#888888").replace("#", ""), 16); return isNaN(v) ? .5 : (0.299 * (v >> 16 & 255) + 0.587 * (v >> 8 & 255) + 0.114 * (v & 255)) / 255; };
+const validHex = (h) => /^#?[0-9a-fA-F]{6}$/.test(h || "");
+function inkFor(b) {
+  const base = validHex(b.colorHex) ? b.colorHex : "#3a3a40";
+  if (validHex(b.accentColorHex) && Math.abs(lum(b.accentColorHex) - lum(base)) > .35) return b.accentColorHex.startsWith("#") ? b.accentColorHex : `#${b.accentColorHex}`;
+  return lum(base) > .6 ? "#111" : "#fff";
+}
+/** A spine in its measured color with its title along it, reading top to bottom. */
+function spine(b, w, h, { cls = "", title = true, author = true } = {}) {
+  const color = validHex(b.colorHex) ? (b.colorHex.startsWith("#") ? b.colorHex : `#${b.colorHex}`) : "#3a3a40";
+  const natural = Math.min(w * 0.5, 13, h * 0.1);
+  const fs = natural >= 3 ? natural : Math.min(3, w * 0.9);
+  const showT = title && fs >= 2.5;
+  const showA = showT && author && h >= 70 && natural >= 5;
+  const pad = Math.max(h * 0.05, 2);
+  const label = showT ? `<span class="vt" style="font-size:${fs.toFixed(2)}px;color:${inkFor(b)};padding:${pad}px 0"><span>${esc(shortTitle(b.title))}</span>${showA ? `<span style="font-size:${(fs * .8).toFixed(2)}px;font-weight:500;opacity:.9">${esc(surname(b))}</span>` : ""}</span>` : "";
+  return `<div class="sw ${cls}" data-book="${b.uid}" style="width:${w.toFixed(2)}px;height:${h.toFixed(2)}px;background:linear-gradient(90deg,rgba(255,255,255,.10),transparent 45%,rgba(0,0,0,.18)),${color}">${label}</div>`;
+}
+const statusDot = (b) => {
+  const s = statusOf(b);
+  const t = { matched: "LC record", partial: "Partial record", notFound: "No LC record", pending: "Not cataloged" }[s] || s;
+  return `<span class="status ${s}"><i></i>${t}</span>`;
+};
+function toast(msg) {
+  const root = $("#toast-root");
+  root.innerHTML = "";                       // one message at a time
+  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg;
+  root.appendChild(t); setTimeout(() => t.remove(), 2400);
+}
+const icon = {
+  catalog: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="4" height="16" rx="1"/><rect x="8.5" y="2" width="4" height="18" rx="1"/><rect x="14" y="5" width="3.5" height="15" rx="1" transform="rotate(-12 16 12)"/><rect x="2" y="20.5" width="20" height="1.5" rx=".7"/></svg>',
+  finder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>',
+  subjects: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9z"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/></svg>',
+  review: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  scope: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>',
+};
+
+/* ============================================================
+   Photos (fetched with the auth header, cached as object URLs)
+   ============================================================ */
+const photoURLs = {}, photoLoading = {};
+function photoURL(uid) {
+  if (photoURLs[uid]) return Promise.resolve(photoURLs[uid]);
+  if (!photoLoading[uid]) {
+    photoLoading[uid] = api(`/api/photos/${uid}`).then((blob) => (photoURLs[uid] = URL.createObjectURL(blob))).catch(() => null);
+  }
+  return photoLoading[uid];
+}
+/** Fills <img data-photo="uid"> elements after a render. */
+function hydratePhotos(root = document) {
+  root.querySelectorAll("img[data-photo]").forEach(async (img) => {
+    const url = await photoURL(img.dataset.photo);
+    if (url) { img.src = url; img.closest("[data-photo-wrap]")?.classList.remove("nophoto"); }
+    else img.closest("[data-photo-wrap]")?.replaceWith(Object.assign(document.createElement("div"), { className: "muted", textContent: "Photo not uploaded yet." }));
+  });
+}
+
+/* ============================================================
+   Router and shell
+   ============================================================ */
+const route = () => {
+  const h = location.hash.replace(/^#\/?/, "");
+  const [name, ...rest] = h.split("/");
+  return { name: name || "catalog", arg: rest.map(decodeURIComponent).join("/") };
+};
+const go = (path) => { location.hash = `#/${path}`; };
+window.addEventListener("hashchange", () => { render(); $(".main")?.scrollTo(0, 0); });
+
+function render() {
+  const r = route();
+  if (r.name === "login") return renderSignIn(r.arg);
+  if (!state.token) return renderSignIn();
+  if (!$(".shell")) {
+    $("#app").innerHTML = `<div class="shell"><nav class="side"></nav><main class="main"></main></div>`;
+  }
+  renderSide(r.name);
+  const main = $(".main");
+  const views = { catalog: viewCatalog, book: viewBook, subjects: viewSubjects, subject: viewSubject, finder: viewFinder,
+                  bookcase: viewBookcase, review: viewReview, settings: viewSettings };
+  (views[r.name] || viewCatalog)(main, r.arg);
+}
+
+function renderSide(name) {
+  const top = { book: "catalog", subject: "subjects", bookcase: "finder" }[name] || name;
+  const items = [["catalog", "Catalog"], ["finder", "Finder"], ["subjects", "Subjects"], ["review", "Review"], ["settings", "Settings"]];
+  $(".side").innerHTML = `
+    <div class="brand">Shelf<span>mark</span></div>
+    ${items.map(([k, l]) => `<a class="nav ${top === k ? "on" : ""}" href="#/${k}">${icon[k]}<span>${l}</span></a>`).join("")}
+    <div class="grow"></div>
+    <div class="syncbox" id="syncbox"></div>`;
+  renderSyncBox();
+}
+function renderSyncBox() {
+  const el = $("#syncbox"); if (!el) return;
+  const n = books().length;
+  const when = state.lastSync ? state.lastSync.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "—";
+  el.innerHTML = `<b>${esc(state.library?.name || "Library")}</b><br>${n} books<br>
+    <span class="dotlive ${state.syncError ? "off" : ""}"></span>${state.syncing ? "Syncing…" : state.syncError ? "Offline — will retry" : `Synced ${when}`}
+    ${state.pending.length ? `<br>${state.pending.length} change${state.pending.length === 1 ? "" : "s"} waiting` : ""}`;
+}
+
+/* ============================================================
+   Sign in
+   ============================================================ */
+function renderSignIn(code = "") {
+  const palette = ["#B23A2E", "#E8DCC0", "#1F3A5F", "#FF5A1F", "#2E2E2E", "#6B8F71"];
+  $("#app").innerHTML = `<div class="signin"><div class="box">
+    <div class="minis">${palette.map((c, i) => `<div class="sw" style="width:${20 + (i % 3) * 6}px;height:${80 + (i * 37) % 40}px;background:${c}"></div>`).join("")}</div>
+    <h1>Shelf<span>mark</span></h1>
+    <p class="muted" style="margin-top:6px">Your shelves, indexed, on the web.</p>
+    <form id="signin"><input class="codein" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000-000" value="${esc(code)}">
+    <button class="btn" style="width:100%">Sign in</button></form>
+    <p id="signin-msg" class="muted" style="margin-top:12px;min-height:20px"></p>
+    <div class="steps">To get a code: open <b>Shelfmark</b> on your iPhone, go to <b>Settings › Web companion</b> and tap <b>Sign in a browser</b>. Codes last ten minutes. You can also send yourself the sign-in link from the same screen.</div>
+  </div></div>`;
+  const submit = async (e) => {
+    e?.preventDefault();
+    const v = $("#code").value;
+    $("#signin-msg").textContent = "Signing in…";
+    try {
+      const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: v }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      state.token = data.token; state.library = { libraryId: data.libraryId, name: data.name };
+      localStorage.setItem(LS.token, data.token); localStorage.setItem(LS.lib, JSON.stringify(state.library));
+      state.records = { bookcase: {}, shelf: {}, photo: {}, book: {} }; state.cursor = 0; state.pending = [];
+      history.replaceState(null, "", "#/catalog");
+      await sync(); render();
+    } catch (err) { $("#signin-msg").textContent = err.message; }
+  };
+  $("#signin").addEventListener("submit", submit);
+  $("#code").addEventListener("input", (e) => {
+    const d = e.target.value.replace(/\D/g, "").slice(0, 6);
+    e.target.value = d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d;
+  });
+  if (code.replace(/\D/g, "").length === 6) { $("#code").value = `${code.slice(0, 3)}-${code.slice(3, 6)}`; submit(); }
+}
+
+function signOut(callServer = true) {
+  if (callServer) api("/api/logout", { method: "POST" }).catch(() => {});
+  state.token = ""; state.library = null; state.records = { bookcase: {}, shelf: {}, photo: {}, book: {} }; state.cursor = 0; state.pending = [];
+  Object.values(LS).forEach((k) => localStorage.removeItem(k));
+  location.hash = "#/catalog"; render();
+}
+
+/* ============================================================
+   Catalog
+   ============================================================ */
+function viewCatalog(main) {
+  const c = state.catalog;
+  if (!books().length) {
+    main.innerHTML = `<div class="page"><h1 class="title">Catalog</h1><div class="card"><b>No books yet.</b>
+      <p class="muted" style="margin-top:6px">Scan shelves with Shelfmark on your iPhone; they appear here within a few seconds of saving.</p></div></div>`;
+    return;
+  }
+  const matched = books().filter((b) => statusOf(b) === "matched").length;
+  main.innerHTML = `<div class="page">
+    <h1 class="title">Catalog</h1>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <form class="search" id="qform" style="flex:1;min-width:260px">${icon.search}
+        <input id="q" placeholder="${c.mode === "ask" ? "Ask in your own words, e.g. books on public housing in New Haven" : "Title, author, subject, call number, address…"}" value="${esc(c.q)}" autocomplete="off"></form>
+      <div class="seg"><button data-mode="keyword" class="${c.mode === "keyword" ? "on" : ""}">Keyword</button>
+        <button data-mode="ask" class="${c.mode === "ask" ? "on" : ""}" ${state.health.claude ? "" : 'title="Needs a Claude API key on the server"'}>✦ Ask</button></div>
+    </div>
+    ${c.mode === "keyword" ? `
+      <div class="stats">
+        <div class="stat"><b>${books().length}</b><span class="label">books</span></div>
+        <div class="stat"><b>${cases().length}</b><span class="label">bookcases</span></div>
+        <div class="stat"><b>${Math.round(matched / books().length * 100)}%</b><span class="label">LC matched</span></div>
+        <div class="stat"><b>${books().filter((b) => b.verified).length}</b><span class="label">confirmed</span></div>
+      </div>
+      <div class="row-controls">
+        <div class="seg">${[["call", "Call no."], ["title", "Title"], ["author", "Author"], ["location", "Location"], ["recent", "Recent"], ["unconfirmed", "Unconfirmed"]]
+          .map(([k, l]) => `<button data-sort="${k}" class="${c.sort === k ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="spacer"></div>
+        <div class="seg"><button data-layout="list" class="${c.layout === "list" ? "on" : ""}">List</button><button data-layout="spines" class="${c.layout === "spines" ? "on" : ""}">Spines</button></div>
+      </div>` : ""}
+    <div id="results"></div></div>`;
+  renderResults();
+  const q = $("#q");
+  q.focus(); q.setSelectionRange(q.value.length, q.value.length);
+  q.addEventListener("input", () => { c.q = q.value; c.limit = 200; if (c.mode === "keyword") renderResults(); });
+  $("#qform").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (c.mode === "ask") return askAI();
+    const r = keywordResults(); if (r.length === 1) go(`finder/${r[0].uid}`);
+  });
+}
+
+function keywordResults() {
+  const c = state.catalog;
+  const terms = c.q.toLowerCase().split(/\s+/).filter(Boolean);
+  let list = books().filter((b) => { const blob = searchBlob(b); return terms.every((t) => blob.includes(t)); });
+  const loc = (b) => { const s = shelfOf(b), bc = caseOf(s); return `${String(bc?.sortOrder ?? 999).padStart(4, "0")}-${String(s?.number ?? 0).padStart(3, "0")}-${String(b.position ?? 0).padStart(4, "0")}`; };
+  const sorts = {
+    call: (a, b) => cmp(callSortKey(a.lcCallNumber), callSortKey(b.lcCallNumber)),
+    title: (a, b) => String(a.title).localeCompare(String(b.title)),
+    author: (a, b) => String(a.authorsText).localeCompare(String(b.authorsText)),
+    location: (a, b) => loc(a).localeCompare(loc(b)),
+    recent: (a, b) => (b.dateAdded || 0) - (a.dateAdded || 0),
+    unconfirmed: (a, b) => loc(a).localeCompare(loc(b)),
+  };
+  if (c.sort === "unconfirmed") list = list.filter((b) => !b.verified);
+  return list.sort(sorts[c.sort] || sorts.call);
+}
+
+function bookRow(b, reason) {
+  return `<div class="brow" data-open="${b.uid}">
+    ${spine(b, 20, 66)}
+    <div class="meta"><div class="ti">${esc(b.title || "Unidentified spine")} ${b.verified ? '<span class="tick">✔</span>' : ""}</div>
+      ${b.authorsText ? `<div class="au">${esc(b.authorsText)}</div>` : ""}
+      <div class="cn">${b.lcCallNumber ? esc(b.lcCallNumber) : statusDot(b)}</div>
+      ${reason ? `<div class="reason">${esc(reason)}</div>` : ""}</div>
+    ${badge(address(b))}</div>`;
+}
+
+function renderResults() {
+  const el = $("#results"); if (!el) return;
+  const c = state.catalog;
+  if (c.mode === "ask") {
+    if (c.asking) { el.innerHTML = `<p class="muted" style="margin-top:30px"><span class="spinner"></span>&nbsp; Reading your catalog…</p>`; return; }
+    if (c.askError) { el.innerHTML = `<p class="warn" style="margin-top:20px">${esc(c.askError)}</p>`; return; }
+    if (!c.ask) {
+      const ex = ["Books about public housing in American cities", "The yellow MIT Press book about Las Vegas", "Everything by Christopher Alexander", "Novels set in New York on bookcase B"];
+      el.innerHTML = `<div style="margin-top:26px"><div class="display" style="font-size:24px;margin-bottom:10px">Ask in your own words</div>
+        ${ex.map((x) => `<p style="margin:8px 0"><a href="#" class="signal" data-example="${esc(x)}">“${esc(x)}”</a></p>`).join("")}
+        ${state.health.claude ? "" : `<p class="muted" style="margin-top:14px">AI search needs a Claude API key set on the Shelfmark server.</p>`}</div>`;
+      return;
+    }
+    el.innerHTML = `<div style="margin:22px 0 12px"><span class="signal">✦</span> <b>${esc(c.ask.interpretation)}</b>
+      <div class="label" style="margin-top:6px">${c.ask.results.length} matches</div></div>
+      <div class="rows">${c.ask.results.map((h) => state.records.book[h.uid] ? bookRow(state.records.book[h.uid], h.reason) : "").join("")}</div>`;
+    return;
+  }
+  const list = keywordResults();
+  if (!list.length) { el.innerHTML = `<p class="muted" style="margin-top:30px">No books match “${esc(c.q)}”. Try ✦ Ask to search by meaning.</p>`; return; }
+  if (c.layout === "spines") {
+    el.innerHTML = `<div class="wall">${list.slice(0, c.limit * 2).map((b) => spine(b, 30, 120 + (b.boxY1 - b.boxY0 || .7) * 50)).join("")}</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="rows">${list.slice(0, c.limit).map((b) => bookRow(b)).join("")}</div>
+    ${list.length > c.limit ? `<p style="text-align:center;margin:18px"><button class="btn ghost" data-more>Show more (${list.length - c.limit})</button></p>` : ""}`;
+}
+
+async function askAI() {
+  const c = state.catalog;
+  if (!c.q.trim()) return;
+  c.asking = true; c.askError = null; renderResults();
+  try { c.ask = await api("/api/ask", { method: "POST", body: { query: c.q } }); }
+  catch (e) { c.askError = e.message; c.ask = null; }
+  c.asking = false; renderResults();
+}
+
+/* ============================================================
+   Book record
+   ============================================================ */
+function viewBook(main, uid) {
+  const b = state.records.book[uid];
+  if (!b) { main.innerHTML = `<div class="page"><p class="muted">This book is no longer in the catalog.</p><p><a class="signal" href="#/catalog">Back to the catalog</a></p></div>`; return; }
+  const titleStmt = `${esc(b.title || "[Untitled]")}${b.subtitle ? ` : ${esc(b.subtitle)}` : ""}${b.authorsText ? ` / ${esc(b.authorsText)}` : ""}.`;
+  let pub = [b.publicationPlace && `${b.publicationPlace} :`, b.publisher].filter(Boolean).join(" ");
+  if (b.year) pub += pub ? `, ${b.year}` : b.year;
+  const imprint = [b.edition, pub && `${pub}.`].filter(Boolean).join(" — ");
+  const subjects = subjectsOf(b);
+  const p = photoOf(b);
+  main.innerHTML = `<div class="page">
+    <p style="margin-bottom:16px"><a class="signal" href="javascript:history.back()">‹ Back</a></p>
+    <div class="detail-head">
+      ${spine(b, 50, 210)}
+      <div style="flex:1;min-width:0">
+        <h1>${esc(b.title || "Unidentified spine")}</h1>
+        ${b.subtitle ? `<p class="muted" style="font-size:17px;margin-top:6px">${esc(b.subtitle)}</p>` : ""}
+        ${b.authorsText ? `<p class="muted" style="font-size:20px;margin-top:8px">${esc(b.authorsText)}</p>` : ""}
+        <div style="display:flex;gap:14px;align-items:center;margin-top:16px;flex-wrap:wrap">${badge(address(b), true)}
+          ${b.verified ? `<span class="confirmed">✔ CONFIRMED</span>` : ""}</div>
+        <p class="muted" style="font-size:13.5px;margin-top:8px">${esc(describe(b))}</p>
+        <div class="actions" style="margin-top:18px">
+          <a class="btn" href="#/finder/${b.uid}">${icon.scope} Show on shelf</a>
+          ${b.shelfUid ? `<a class="btn ghost" href="#/review/${b.shelfUid}/${b.uid}">✓ Review shelf</a>` : ""}
+          <button class="btn ghost" data-act="verify" data-uid="${b.uid}">${b.verified ? "Mark unconfirmed" : "✔ Confirm"}</button>
+          <button class="btn ghost" data-act="edit" data-uid="${b.uid}">Edit</button>
+        </div>
+      </div>
+    </div>
+    ${isUnidentified(b) || statusOf(b) === "notFound" ? `<div class="warn" style="margin-bottom:20px"><b>${b.title ? "No catalog record found" : "This spine wasn't identified"}</b>
+      <p>Upload a photo of the cover, title page or copyright page, or type the title and author.</p>
+      <button class="btn" data-act="identify" data-uid="${b.uid}">Identify this book</button></div>` : ""}
+    <div class="grid2">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;margin-bottom:14px"><span class="label">Catalog record</span>${statusDot(b)}</div>
+        <div class="lccard">
+          <div class="lcstack">${b.lcCallNumber ? labelLines(b.lcCallNumber).map((l) => `<div>${esc(l)}</div>`).join("") : '<span class="muted">—</span>'}</div>
+          <div class="entry">${b.authorHeading ? `<b>${esc(b.authorHeading)}</b><br>` : ""}${titleStmt}${imprint ? `<br>${esc(imprint)}` : ""}</div>
+        </div>
+        ${b.callNumberSource ? `<p style="font-size:12.5px;margin-top:12px;color:${/proposed/i.test(b.callNumberSource) ? "var(--yellow)" : "var(--muted)"}">Call number: ${esc(b.callNumberSource)}</p>` : ""}
+        <dl class="kv">${[["ISBN", b.isbn], ["LCCN", b.lccn], ["SOURCES", b.catalogSource]].filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+        ${b.catalogURL ? `<p style="margin-top:10px"><a class="signal" target="_blank" rel="noopener" href="${esc(b.catalogURL)}">View source record ↗</a></p>` : ""}
+        ${subjects.length ? `<div class="label" style="margin:18px 0 4px">Subjects</div>${subjects.map((s, i) => `<a class="subj" href="#/subject/${encodeURIComponent(s)}"><i>${i + 1}.</i><span>${esc(s)}</span><em class="muted">›</em></a>`).join("")}` : ""}
+      </div>
+      <div style="display:grid;gap:18px">
+        ${p ? `<div><div class="label" style="margin-bottom:8px">As photographed</div>${cropHTML(b, 230)}</div>` : ""}
+        ${b.spineText || b.graphicNotes ? `<div class="card"><div class="label" style="margin-bottom:8px">Read from the spine</div>
+          ${b.spineText ? `<p style="font-style:italic">“${esc(b.spineText)}”</p>` : ""}${b.graphicNotes ? `<p class="muted" style="margin-top:6px;font-size:14px">${esc(b.graphicNotes)}</p>` : ""}
+          <p class="mono muted" style="font-size:11px;margin-top:8px">Identification confidence ${Math.round((b.confidence || 0) * 100)}%</p></div>` : ""}
+        ${b.notes ? `<div class="card"><div class="label" style="margin-bottom:6px">Notes</div><p style="white-space:pre-wrap">${esc(b.notes)}</p></div>` : ""}
+        <div class="actions">
+          <button class="btn ghost" data-act="lookup" data-uid="${b.uid}" ${b.title ? "" : "disabled"}>↻ Look up again</button>
+          <button class="btn ghost" data-act="research" data-uid="${b.uid}" ${b.title && state.health.claude ? "" : "disabled"}>◍ Research online</button>
+          <button class="btn ghost" data-act="identify" data-uid="${b.uid}">Identify by cover</button>
+          <button class="btn danger" data-act="delete" data-uid="${b.uid}">Delete</button>
+        </div>
+        <p id="lookup-msg" class="muted" style="font-size:13px"></p>
+      </div>
+    </div></div>`;
+  hydratePhotos(main);
+}
+
+/** The spine cut from its shelf photo, with neighbours dimmed. */
+function cropHTML(b, height) {
+  const p = photoOf(b); if (!p) return "";
+  const imgH = height, imgW = imgH * (p.pixelWidth / p.pixelHeight || 1);
+  const cx = ((b.boxX0 + b.boxX1) / 2) * imgW;
+  const hx = b.boxX0 * imgW, hw = (b.boxX1 - b.boxX0) * imgW, hy = b.boxY0 * imgH, hh = (b.boxY1 - b.boxY0) * imgH;
+  return `<div class="cropbox" data-photo-wrap style="height:${height}px" data-cx="${cx}">
+    <div class="cropinner" style="position:absolute;top:0;left:calc(50% - ${cx}px);width:${imgW}px;height:${imgH}px">
+      <img data-photo="${p.uid}" style="left:0;top:0;width:${imgW}px;height:${imgH}px" alt="">
+      <div class="hole" style="left:${hx - 3}px;top:${hy - 3}px;width:${hw + 6}px;height:${hh + 6}px"></div></div></div>`;
+}
+
+/* ============================================================
+   Subjects
+   ============================================================ */
+function viewSubjects(main) {
+  const counts = {};
+  for (const b of books()) for (const s of subjectsOf(b)) counts[s] = (counts[s] || 0) + 1;
+  const headings = Object.keys(counts).sort((a, b) => a.localeCompare(b));
+  main.innerHTML = `<div class="page"><h1 class="title">Subjects</h1>
+    <form class="search" onsubmit="return false">${icon.search}<input id="sf" placeholder="Filter ${headings.length} subject headings"></form>
+    <div id="slist" style="margin-top:16px"></div></div>`;
+  const draw = (f = "") => {
+    const list = headings.filter((h) => h.toLowerCase().includes(f.toLowerCase()));
+    $("#slist").innerHTML = list.length ? `<div class="card" style="padding:6px 18px">${list.map((h) =>
+      `<a class="subj" href="#/subject/${encodeURIComponent(h)}"><span>${esc(h)}</span><em class="mono muted" style="font-size:12px">${counts[h]}</em></a>`).join("")}</div>`
+      : `<p class="muted">${headings.length ? "No headings match." : "Subject headings appear as books are matched to Library of Congress records."}</p>`;
+  };
+  draw(); $("#sf").addEventListener("input", (e) => draw(e.target.value));
+}
+
+function viewSubject(main, heading) {
+  const main0 = heading.split(" -- ")[0].toLowerCase();
+  const exact = books().filter((b) => subjectsOf(b).some((s) => s.toLowerCase() === heading.toLowerCase()));
+  const related = books().filter((b) => !exact.includes(b) && subjectsOf(b).some((s) => s.split(" -- ")[0].toLowerCase() === main0));
+  const sorted = (l) => l.sort((a, b) => cmp(callSortKey(a.lcCallNumber), callSortKey(b.lcCallNumber)));
+  main.innerHTML = `<div class="page"><p style="margin-bottom:16px"><a class="signal" href="javascript:history.back()">‹ Back</a></p>
+    <h1 class="title">${esc(heading)}</h1>
+    <div class="label" style="margin-bottom:10px">${exact.length} book${exact.length === 1 ? "" : "s"}</div>
+    <div class="rows">${sorted(exact).map((b) => bookRow(b)).join("")}</div>
+    ${related.length ? `<div class="label" style="margin:24px 0 10px">Also under “${esc(heading.split(" -- ")[0])}”</div><div class="rows">${sorted(related).map((b) => bookRow(b)).join("")}</div>` : ""}</div>`;
+}
+
+/* ============================================================
+   Finder: every bookcase drawn as an elevation, on a zoomable canvas
+   ============================================================ */
+function shelfHTML(shelf, bc, k, shelfH, target) {
+  const list = booksOn(shelf);
+  const tallest = Math.max(...list.map((b) => (b.boxY1 - b.boxY0) || 0), 0.01);
+  const hot = target && target.shelfUid === shelf.uid;
+  return `<div class="shelf ${hot ? "hot" : ""}" style="height:${shelfH}px">
+    <span class="num">${shelf.number}</span>
+    ${shelf.contentsNote ? `<div class="hatch"><span>${esc(shelf.contentsNote.toUpperCase())}</span></div>` : list.length ? "" : `<div class="empty">shelf ${shelf.number} · not scanned</div>`}
+    ${list.map((b) => {
+      const hit = target && b.uid === target.uid;
+      const w = Math.max(drawingWidth(b) * k, 2), h = shelfH * (0.62 + 0.36 * (((b.boxY1 - b.boxY0) || tallest) / tallest));
+      return `<div style="position:relative;display:flex;align-items:flex-end;${hit ? "z-index:4" : ""}">${spine(b, w, h, { cls: hit ? "hit" : "" })}${hit ? `<div class="ring"></div><div class="flag" style="bottom:${h + 6}px"><b>${address(b)}</b><i></i><u></u></div>` : ""}</div>`;
+    }).join("")}</div>`;
+}
+
+function casesHTML(list, target, { caseW = 300, shelfH = 78 } = {}) {
+  return `<div class="cases">${list.map((bc) => {
+    const shelves = shelvesOf(bc);
+    const fullest = Math.max(...shelves.map((s) => booksOn(s).reduce((a, b) => a + drawingWidth(b), 0)), 0.0001);
+    const k = Math.min((caseW - 12) / fullest, 40 / 0.08 * (caseW / 300));
+    const hot = target && caseOf(shelfOf(target))?.uid === bc.uid;
+    return `<div class="case ${hot ? "hot" : ""} ${target && !hot ? "dim" : ""}" data-case="${bc.uid}">
+      <h3 data-fullcase="${bc.uid}" title="Open the whole bookcase"><span class="code">${esc(bc.code)}</span><div><small>${esc(bc.name)}</small><em>${esc(bc.room || "")}</em></div><span class="muted" style="font-size:13px">⤢</span></h3>
+      <div class="carcass ${target ? "dimbooks" : ""}" style="width:${caseW + 16}px">${shelves.map((s) => shelfHTML(s, bc, k, shelfH, target)).join("")}</div></div>`;
+  }).join("")}</div>`;
+}
+
+/** Pan and zoom with the cursor or fingers as the anchor. Content is laid out once; zoom is a GPU transform. */
+function makeCanvas(canvas, stage, { min = 0.15, max = 6 } = {}) {
+  const v = { s: 1, tx: 0, ty: 0 };
+  const apply = (animate = false) => {
+    stage.classList.toggle("animate", animate);
+    stage.style.transform = `translate(${v.tx}px, ${v.ty}px) scale(${v.s})`;
+    const lbl = canvas.querySelector("[data-zoomlabel]"); if (lbl) lbl.textContent = `${Math.round(v.s * 100)}%`;
+  };
+  const zoomAt = (x, y, factor, animate = false) => {
+    const ns = Math.min(max, Math.max(min, v.s * factor));
+    v.tx = x - (x - v.tx) * (ns / v.s); v.ty = y - (y - v.ty) * (ns / v.s); v.s = ns; apply(animate);
+  };
+  const fit = (animate = true) => {
+    const w = stage.offsetWidth, h = stage.offsetHeight, cw = canvas.clientWidth, ch = canvas.clientHeight;
+    v.s = Math.min(max, Math.max(min, Math.min(cw / w, ch / h) * 0.96));
+    v.tx = (cw - w * v.s) / 2; v.ty = (ch - h * v.s) / 2; apply(animate);
+  };
+  /** Centers an element (inside the stage) at a comfortable zoom. */
+  const focus = (el, zoom = null, animate = true) => {
+    if (!el) return fit(animate);
+    let x = 0, y = 0, n = el;
+    while (n && n !== stage) { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; }
+    const ns = zoom ?? Math.max(v.s, Math.min(1.2, canvas.clientHeight / (el.offsetHeight * 1.15)));
+    v.s = Math.min(max, Math.max(min, ns));
+    v.tx = canvas.clientWidth / 2 - (x + el.offsetWidth / 2) * v.s;
+    v.ty = canvas.clientHeight / 2 - (y + el.offsetHeight / 2) * v.s;
+    apply(animate);
+  };
+
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * 0.012));   // trackpad pinch / ctrl+wheel
+    else if (e.deltaMode === 1 || Math.abs(e.deltaY) >= 50 && e.deltaX === 0) zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * 0.0025)); // mouse wheel
+    else { v.tx -= e.deltaX; v.ty -= e.deltaY; apply(); }                                                         // trackpad scroll pans
+  }, { passive: false });
+
+  const pts = new Map(); let last = null, moved = 0;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".zoomctl")) return;
+    // Capture the pointer only once a drag starts, so plain clicks still reach spines and bookcase names.
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY, captured: false }); moved = 0; last = null;
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId)) return;
+    const prev = pts.get(e.pointerId);
+    const cur = { x: e.clientX, y: e.clientY, captured: prev.captured };
+    pts.set(e.pointerId, cur);
+    const r = canvas.getBoundingClientRect();
+    if (pts.size === 1) {
+      moved += Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y);
+      if (moved > 4 && !cur.captured) { canvas.setPointerCapture(e.pointerId); cur.captured = true; canvas.classList.add("dragging"); }
+      if (cur.captured) { v.tx += e.clientX - prev.x; v.ty += e.clientY - prev.y; apply(); }
+    }
+    else if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2 - r.left, my = (a.y + b.y) / 2 - r.top;
+      if (last) { v.tx += mx - last.mx; v.ty += my - last.my; zoomAt(mx, my, d / last.d); }
+      last = { d, mx, my }; moved = 99;
+    }
+  });
+  const end = (e) => { pts.delete(e.pointerId); last = null; if (!pts.size) canvas.classList.remove("dragging"); };
+  canvas.addEventListener("pointerup", end); canvas.addEventListener("pointercancel", end);
+  // A drag shouldn't count as a click on a spine.
+  canvas.addEventListener("click", (e) => { if (moved > 6) { e.stopPropagation(); e.preventDefault(); } }, true);
+  canvas.addEventListener("dblclick", (e) => {
+    if (e.target.closest(".zoomctl")) return;
+    const r = canvas.getBoundingClientRect(); zoomAt(e.clientX - r.left, e.clientY - r.top, v.s < 1.6 ? 2.2 : 0.5, true);
+  });
+  canvas.querySelector("[data-zin]")?.addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1.4, true));
+  canvas.querySelector("[data-zout]")?.addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1 / 1.4, true));
+  canvas.querySelector("[data-zfit]")?.addEventListener("click", () => fit(true));
+  return { v, apply, fit, focus, zoomAt };
+}
+const zoomCtl = `<div class="zoomctl"><button data-zin title="Zoom in">+</button><button data-zout title="Zoom out">−</button><button data-zfit title="Fit">⤢</button><span data-zoomlabel>100%</span></div>
+  <div class="hint">Drag to move · pinch or ⌘-scroll to zoom · double-click to zoom in</div>`;
+
+let finderCanvas = null, finderKey = "";
+function viewFinder(main, arg) {
+  const [targetUid, sub] = arg.split("/");
+  const target = targetUid ? state.records.book[targetUid] : null;
+  const mode = sub === "photo" ? "photo" : "plan";
+  const key = `${targetUid}|${mode}`;
+  const keepView = finderKey === key && finderCanvas && $(".canvas");
+  const saved = keepView ? { ...finderCanvas.v } : null;
+  finderKey = key;
+
+  main.innerHTML = `<div class="page wide">
+    <div class="finderbar">
+      <div style="position:relative;flex:1;min-width:240px;max-width:520px"><form class="search" id="fform">${icon.search}<input id="fq" placeholder="Find a book…" autocomplete="off"></form><div id="fres"></div></div>
+      ${target ? `<div class="target">${spine(target, 12, 46)}<div><div class="t">${esc(target.title || "Unidentified spine")}</div><div class="d">${esc(describe(target))}</div></div>${badge(address(target))}
+        <a class="btn small ghost" href="#/book/${target.uid}">Record</a><a class="btn small ghost" href="#/review/${target.shelfUid}/${target.uid}">Review shelf</a><a class="muted" href="#/finder" title="Clear">✕</a></div>` : ""}
+      <div class="spacer"></div>
+      <div class="seg"><button data-fmode="plan" class="${mode === "plan" ? "on" : ""}">Plan</button><button data-fmode="photo" class="${mode === "photo" ? "on" : ""}" ${target ? "" : "disabled"}>Photo</button></div>
+    </div>
+    ${mode === "plan" ? `<div class="canvas" id="canvas"><div class="stage" id="stage">${cases().length ? casesHTML(cases(), target) : `<p class="muted" style="padding:60px">No bookcases yet.</p>`}</div>${zoomCtl}</div>`
+      : `<div class="photoview">${photoFinderHTML(target)}</div>`}
+  </div>`;
+
+  wireFinderSearch((b) => go(`finder/${b.uid}${mode === "photo" ? "/photo" : ""}`));
+  if (mode === "plan") {
+    finderCanvas = makeCanvas($("#canvas"), $("#stage"));
+    if (saved) { Object.assign(finderCanvas.v, saved); finderCanvas.apply(); }
+    else requestAnimationFrame(() => {
+      finderCanvas.fit(false);
+      if (target) setTimeout(() => finderCanvas.focus($(`[data-case="${caseOf(shelfOf(target))?.uid}"]`)), 120);
+    });
+  } else hydratePhotos(main);
+}
+
+function photoFinderHTML(b) {
+  if (!b) return `<p class="muted">Find a book to see it in its shelf photograph.</p>`;
+  const p = photoOf(b);
+  if (!p) return `<p class="muted">This book was added without a shelf photograph.</p>`;
+  const H = Math.min(window.innerHeight * 0.62, 560), W = H * (p.pixelWidth / p.pixelHeight || 1);
+  return `<div class="photowrap" data-photo-wrap><img data-photo="${p.uid}" style="height:${H}px;width:${W}px" alt="Shelf photograph">
+    <div class="hole" style="left:${b.boxX0 * W - 4}px;top:${b.boxY0 * H - 4}px;width:${(b.boxX1 - b.boxX0) * W + 8}px;height:${(b.boxY1 - b.boxY0) * H + 8}px;box-shadow:0 0 0 3000px rgba(0,0,0,.7)"></div></div>
+    <div style="margin-top:18px">${badge(address(b), true)}<p class="muted" style="margin-top:8px">${esc(describe(b))}</p></div>`;
+}
+
+function wireFinderSearch(onPick) {
+  const input = $("#fq"), res = $("#fres");
+  let hits = [], sel = 0;
+  const draw = () => {
+    res.innerHTML = hits.length ? `<div class="results">${hits.map((b, i) => `<div data-pick="${b.uid}" class="${i === sel ? "sel" : ""}">${spine(b, 8, 32)}<b>${esc(b.title || "Unidentified")}</b><span class="mono signal" style="font-size:11px">${address(b)}</span></div>`).join("")}</div>` : "";
+  };
+  input.addEventListener("input", () => {
+    const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    hits = terms.length ? books().filter((b) => { const s = searchBlob(b); return terms.every((t) => s.includes(t)); }).slice(0, 12) : [];
+    sel = 0; draw();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { sel = Math.min(sel + 1, hits.length - 1); draw(); e.preventDefault(); }
+    if (e.key === "ArrowUp") { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
+    if (e.key === "Escape") { hits = []; draw(); }
+  });
+  $("#fform").addEventListener("submit", (e) => { e.preventDefault(); if (hits[sel]) onPick(hits[sel]); });
+  res.addEventListener("click", (e) => { const p = e.target.closest("[data-pick]"); if (p) onPick(state.records.book[p.dataset.pick]); });
+}
+
+/* Full bookcase: one case large enough to read every title */
+function viewBookcase(main, uid) {
+  const bc = state.records.bookcase[uid];
+  if (!bc) return go("finder");
+  const n = shelvesOf(bc).reduce((a, s) => a + booksOn(s).length, 0);
+  main.innerHTML = `<div class="page wide">
+    <div class="topbar"><a class="signal" href="#/finder">‹ Finder</a><h2>${esc(bc.code)} · ${esc(bc.name)}</h2><span class="muted">${n} books${bc.room ? ` · ${esc(bc.room)}` : ""}</span><div class="spacer"></div></div>
+    <div class="canvas" id="canvas"><div class="stage" id="stage">${casesHTML([bc], null, { caseW: 1100, shelfH: 190 })}</div>${zoomCtl}</div></div>`;
+  const cv = makeCanvas($("#canvas"), $("#stage"), { min: 0.1, max: 4 });
+  requestAnimationFrame(() => cv.fit(false));
+}
+
+/* ============================================================
+   Review mode: one book at a time across a shelf
+   ============================================================ */
+function viewReview(main, arg) {
+  const [shelfUid, startUid] = arg.split("/");
+  const shelf = state.records.shelf[shelfUid];
+  if (!shelf) return viewReviewPicker(main);
+  const list = booksOn(shelf);
+  const bc = caseOf(shelf);
+  if (state.review.shelf !== shelfUid) {
+    state.review.shelf = shelfUid;
+    const startAt = list.findIndex((b) => b.uid === startUid);
+    state.review.index = startAt >= 0 ? startAt : Math.max(list.findIndex((b) => !b.verified), 0);
+  }
+  if (!list.length) { main.innerHTML = `<div class="page"><h1 class="title">Shelf ${esc(bc?.code)}-${shelf.number}</h1><p class="muted">No books on this shelf.</p></div>`; return; }
+  const verified = list.filter((b) => b.verified).length;
+  const done = verified === list.length && state.review.index >= list.length;
+  if (done) {
+    main.innerHTML = `<div class="page" style="text-align:center;padding-top:80px"><div style="font-size:56px;color:var(--signal)">✔</div>
+      <h1 class="title">Shelf ${esc(bc?.code)}-${shelf.number} confirmed</h1><p class="muted">All ${list.length} books have been checked.</p>
+      <p style="margin-top:20px" class="actions" ><button class="btn ghost" data-act="review-restart" style="margin:auto">Review again</button><a class="btn" href="#/review" style="margin:auto">Another shelf</a></p></div>`;
+    return;
+  }
+  const i = Math.min(state.review.index, list.length - 1);
+  const b = list[i];
+  const tot = list.reduce((a, x) => a + drawingWidth(x), 0) || 1;
+  const imprint = [b.edition, b.publisher, b.year].filter(Boolean).join(" · ");
+  main.innerHTML = `<div class="page">
+    <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap"><h1 class="title" style="margin:0">Review ${esc(bc?.code)}-${shelf.number}</h1>
+      <span class="display" style="font-size:22px">Book ${i + 1} of ${list.length}</span><div class="spacer"></div>
+      <span class="mono signal" style="font-weight:700">${verified} confirmed</span></div>
+    <div class="pb" style="margin:12px 0 4px"><i style="width:${verified / list.length * 100}%"></i></div>
+    <div class="strip" id="strip">${list.map((x, j) => `<div data-jump="${j}" class="${j === i ? "cur" : ""}" style="opacity:${j === i ? 1 : .6}">${spine(x, Math.max(drawingWidth(x) / tot * Math.min(1000, window.innerWidth - 300), 3), j === i ? 56 : 42)}${x.verified ? '<i style="position:absolute;top:3px;left:50%;width:5px;height:5px;margin-left:-2.5px;border-radius:50%;background:var(--green)"></i>' : ""}</div>`).join("")}</div>
+    <div class="review">
+      <div>${photoOf(b) ? cropHTML(b, 300) : `<div class="card" style="display:grid;place-items:center;height:300px">${spine(b, 56, 260)}</div>`}</div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">${badge(address(b))}${b.verified ? '<span class="confirmed">✔ CONFIRMED</span>' : statusDot(b)}</div>
+        <div class="display" style="font-size:28px;line-height:1.08;margin-top:12px;${b.title ? "" : "color:var(--muted)"}">${esc(b.title || "Unidentified spine")}</div>
+        ${b.subtitle ? `<p style="margin-top:4px">${esc(b.subtitle)}</p>` : ""}
+        ${b.authorsText ? `<p class="muted" style="font-size:18px;margin-top:6px">${esc(b.authorsText)}</p>` : ""}
+        ${imprint ? `<p style="margin-top:6px;font-size:14px">${esc(imprint)}</p>` : ""}
+        ${b.lcCallNumber ? `<p style="margin-top:10px"><span class="mono signal" style="font-weight:700;font-size:18px">${esc(b.lcCallNumber)}</span> <span class="muted" style="font-size:12px">${esc(b.callNumberSource || "")}</span></p>` : ""}
+        ${b.spineText ? `<p class="muted" style="font-style:italic;font-size:13px;margin-top:10px">Spine: “${esc(b.spineText)}”</p>` : ""}
+        ${isUnidentified(b) ? `<p style="color:var(--yellow);font-size:13px;margin-top:10px">Not identified. Use Identify to upload the cover or type the title.</p>` : ""}
+        <button class="btn" style="width:100%;margin-top:16px" data-act="review-confirm" data-uid="${b.uid}">✓ ${isUnidentified(b) ? "Confirm as is" : "Correct"}</button>
+        <div class="actions" style="margin-top:10px">
+          <button class="btn ghost" data-act="review-prev">‹</button>
+          <button class="btn ghost" data-act="identify" data-uid="${b.uid}" style="flex:1">Identify</button>
+          <button class="btn ghost" data-act="edit" data-uid="${b.uid}" style="flex:1">Edit</button>
+          <button class="btn danger" data-act="delete" data-uid="${b.uid}">🗑</button>
+          <button class="btn ghost" data-act="review-next">›</button>
+        </div>
+        <p class="keys"><kbd>Enter</kbd> correct · <kbd>←</kbd><kbd>→</kbd> move · <kbd>E</kbd> edit · <kbd>I</kbd> identify · <kbd>Del</kbd> delete</p>
+      </div>
+    </div></div>`;
+  hydratePhotos(main);
+}
+
+function viewReviewPicker(main) {
+  const rows = cases().map((bc) => `<div class="card" style="margin-bottom:14px"><div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px"><span class="display signal" style="font-size:28px">${esc(bc.code)}</span><b>${esc(bc.name)}</b></div>
+    ${shelvesOf(bc).filter((s) => booksOn(s).length).map((s) => {
+      const l = booksOn(s), v = l.filter((b) => b.verified).length;
+      return `<a class="brow" href="#/review/${s.uid}" style="margin-bottom:8px"><span class="mono" style="width:40px">${esc(bc.code)}-${s.number}</span>
+        <div class="meta"><div class="pb"><i style="width:${v / l.length * 100}%"></i></div></div><span class="mono muted" style="font-size:12px">${v}/${l.length} confirmed</span></a>`;
+    }).join("") || '<p class="muted">No scanned shelves.</p>'}</div>`).join("");
+  main.innerHTML = `<div class="page"><h1 class="title">Review</h1><p class="muted" style="margin-bottom:18px">Step across a shelf one book at a time and confirm each identification.</p>${rows || '<p class="muted">No bookcases yet.</p>'}</div>`;
+  state.review.shelf = null;
+}
+
+function reviewStep(delta) {
+  const shelf = state.records.shelf[state.review.shelf]; if (!shelf) return;
+  const n = booksOn(shelf).length;
+  state.review.index = Math.min(Math.max((state.review.index ?? 0) + delta, 0), n - 1);
+  render();
+}
+function reviewConfirm(uid) {
+  update("book", uid, { verified: true });
+  const list = booksOn(state.records.shelf[state.review.shelf]);
+  const i = state.review.index;
+  const next = list.findIndex((b, j) => j > i && !b.verified);
+  const earlier = list.findIndex((b) => !b.verified);
+  state.review.index = next >= 0 ? next : earlier >= 0 ? earlier : list.length;
+  render();
+}
+document.addEventListener("keydown", (e) => {
+  if (route().name !== "review" || $(".backdrop") || /input|textarea|select/i.test(document.activeElement?.tagName)) return;
+  const list = state.review.shelf ? booksOn(state.records.shelf[state.review.shelf] || {}) : [];
+  const b = list[Math.min(state.review.index ?? 0, list.length - 1)];
+  if (!b) return;
+  if (e.key === "ArrowRight") reviewStep(1);
+  else if (e.key === "ArrowLeft") reviewStep(-1);
+  else if (e.key === "Enter") reviewConfirm(b.uid);
+  else if (e.key.toLowerCase() === "e") openEditor(b.uid);
+  else if (e.key.toLowerCase() === "i") openIdentify(b.uid);
+  else if (e.key === "Delete" || e.key === "Backspace") confirmDelete(b.uid);
+  else return;
+  e.preventDefault();
+});
+
+/* ============================================================
+   Settings
+   ============================================================ */
+function viewSettings(main) {
+  main.innerHTML = `<div class="page"><h1 class="title">Settings</h1>
+    <div class="grid2">
+      <div class="card"><div class="label" style="margin-bottom:10px">Library</div>
+        <dl class="kv"><dt>NAME</dt><dd>${esc(state.library?.name || "")}</dd><dt>BOOKS</dt><dd>${books().length}</dd>
+          <dt>BOOKCASES</dt><dd>${cases().length}</dd><dt>SERVER</dt><dd>${esc(location.host)}</dd>
+          <dt>SYNC</dt><dd>${state.syncError ? `Offline (${esc(state.syncError)})` : state.lastSync ? `Last synced ${state.lastSync.toLocaleTimeString()}` : "—"}</dd>
+          <dt>AI FEATURES</dt><dd>${state.health.claude ? "On" : "Off: the server has no Claude API key"}</dd></dl>
+        <div class="actions" style="margin-top:18px"><button class="btn ghost" data-act="sync-now">Sync now</button><button class="btn ghost" data-act="export">Export catalog (JSON)</button></div></div>
+      <div class="card"><div class="label" style="margin-bottom:10px">How sync works</div>
+        <p class="muted" style="font-size:14px;line-height:1.55">This browser is connected to the library on your iPhone through your Shelfmark server. Scans saved on the iPhone appear here in seconds; confirmations and corrections made here appear on the iPhone the next time it syncs (when the app opens, and every minute while it's in use). If both change the same book, the most recent edit wins.</p>
+        <p class="muted" style="font-size:14px;line-height:1.55;margin-top:10px">To connect another browser, open Shelfmark on the iPhone, go to Settings › Web companion, and tap Sign in a browser.</p>
+        <button class="btn danger" style="margin-top:16px" data-act="signout">Sign out of this browser</button></div>
+    </div></div>`;
+}
+
+/* ============================================================
+   Modals: edit, identify, delete
+   ============================================================ */
+function modal(html, onMount) {
+  const root = $("#modal-root");
+  root.innerHTML = `<div class="backdrop"><div class="modal">${html}</div></div>`;
+  const close = () => { root.innerHTML = ""; document.removeEventListener("keydown", esc_); };
+  const esc_ = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", esc_);
+  root.querySelector(".backdrop").addEventListener("mousedown", (e) => { if (e.target.classList.contains("backdrop")) close(); });
+  root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", close));
+  onMount?.(root.querySelector(".modal"), close);
+  return close;
+}
+
+function openEditor(uid) {
+  const b = state.records.book[uid]; if (!b) return;
+  const f = (k, label, ph = "") => `<label class="f">${label}</label><input class="field" name="${k}" value="${esc(b[k] || "")}" placeholder="${esc(ph)}">`;
+  modal(`<h3>Edit book</h3><p class="muted" style="font-size:13px">${esc(address(b))}</p>
+    <form id="edit">
+      ${f("title", "Title")}${f("subtitle", "Subtitle")}
+      <div class="two">${f("authorsText", "Authors (display form)")}${f("authorHeading", "Main entry", "Jacobs, Jane, 1916-2006")}</div>
+      <div class="two">${f("edition", "Edition", "1st ed.")}${f("publicationPlace", "Place of publication")}</div>
+      <div class="two">${f("publisher", "Publisher")}${f("year", "Year")}</div>
+      <div class="two">${f("lcCallNumber", "LC call number", "HT167.J3 1961")}${f("isbn", "ISBN")}</div>
+      ${f("lccn", "LCCN")}
+      <label class="f">Subjects (one per line; subdivisions with --)</label><textarea class="field" name="subjects" rows="4">${esc(subjectsOf(b).join("\n"))}</textarea>
+      <label class="f">Notes</label><textarea class="field" name="notes" rows="2" placeholder="Condition, provenance, loans…">${esc(b.notes || "")}</textarea>
+      <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn">Save</button></div>
+    </form>`, (m, close) => {
+    m.querySelector("#edit").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target).entries());
+      const call = normalizeCallNumber(d.lcCallNumber);
+      const patch = { title: d.title.trim(), subtitle: d.subtitle.trim(), authorsText: d.authorsText.trim(), authorHeading: d.authorHeading.trim(),
+        edition: d.edition.trim(), publicationPlace: d.publicationPlace.trim(), publisher: d.publisher.trim(), year: d.year.trim(),
+        lcCallNumber: call, lcClass: classLetters(call), isbn: d.isbn.replace(/[^0-9Xx]/g, ""), lccn: d.lccn.replace(/\s/g, ""),
+        subjectsText: normalizeSubjects(d.subjects.split(/\n|\|/)).join(" | "), notes: d.notes };
+      if (call && call !== b.lcCallNumber && !b.callNumberSource) patch.callNumberSource = "Entered by hand";
+      if (call) patch.catalogStatusRaw = "matched";
+      update("book", uid, patch); close(); toast("Saved");
+    });
+  });
+}
+
+function recordSummary(r) {
+  return `<div class="card" style="margin-top:14px"><b>${esc([r.title, r.subtitle].filter(Boolean).join(" : "))}</b>
+    ${r.authors?.length ? `<p>${esc(r.authors.join(", "))}</p>` : ""}
+    <p class="muted" style="font-size:13px">${esc([r.edition, r.publisher, r.year].filter(Boolean).join(" · "))}</p>
+    ${r.lcCallNumber ? `<p class="mono signal" style="font-weight:700;margin-top:6px">${esc(r.lcCallNumber)} <span class="muted" style="font-weight:400;font-size:12px">${esc(r.callNumberSource || "")}</span></p>` : ""}</div>`;
+}
+
+function openIdentify(uid) {
+  const b = state.records.book[uid]; if (!b) return;
+  let record = null, typed = null;
+  modal(`<h3>Identify book</h3><p class="muted" style="font-size:13px">${esc(address(b))}${b.spineText ? ` · spine: “${esc(b.spineText)}”` : ""}</p>
+    <label class="drop" id="drop" style="display:block;margin-top:16px"><input type="file" id="cover" accept="image/*" hidden>
+      <b>Upload a photo of the cover</b><br><span style="font-size:13px">or the title page, or the copyright page with the ISBN (best for identifying the edition). Drag a file here or click.</span></label>
+    <form id="typed" style="margin-top:6px"><div class="label" style="margin-top:16px">Or type it in</div>
+      <div class="two"><div><label class="f">Title</label><input class="field" name="title" value="${esc(b.title || "")}"></div>
+      <div><label class="f">Author(s)</label><input class="field" name="authors" value="${esc(b.authorsText || "")}"></div>
+      <div><label class="f">Publisher</label><input class="field" name="publisher" value="${esc(b.publisher || "")}"></div>
+      <div><label class="f">ISBN</label><input class="field" name="isbn" value="${esc(b.isbn || "")}"></div></div>
+      <div class="foot" style="justify-content:flex-start"><button class="btn ghost">Find catalog record</button></div></form>
+    <div id="idstatus" class="muted" style="font-size:13px;margin-top:10px"></div><div id="idresult"></div>
+    <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn" id="use" disabled>Use this record</button></div>`, (m, close) => {
+    const status = (t, spin) => { m.querySelector("#idstatus").innerHTML = (spin ? '<span class="spinner"></span>&nbsp; ' : "") + esc(t); };
+    const show = (r) => {
+      record = r;
+      m.querySelector("#idresult").innerHTML = r ? recordSummary(r) : `<p class="muted" style="margin-top:12px">No catalog record found. You can still save the title and author you entered.</p>`;
+      const use = m.querySelector("#use"); use.disabled = !r && !typed?.title; use.textContent = r ? "Use this record" : "Save without a record";
+    };
+    const upload = async (file) => {
+      if (!file) return;
+      status("Reading the cover… this can take up to a minute.", true);
+      try {
+        const res = await api("/api/identify-cover", { method: "POST", body: file, raw: true });
+        const c = res.cover || {};
+        const form = m.querySelector("#typed");
+        form.title.value = [c.title, c.subtitle].filter(Boolean).join(": "); form.authors.value = (c.authors || []).join(", ");
+        form.publisher.value = c.publisher || ""; form.isbn.value = c.isbn || "";
+        typed = { title: form.title.value, authors: form.authors.value, publisher: form.publisher.value, isbn: form.isbn.value };
+        status(c.notes || "Read the cover."); show(res.record);
+      } catch (e) { status(e.message); }
+    };
+    m.querySelector("#cover").addEventListener("change", (e) => upload(e.target.files[0]));
+    const drop = m.querySelector("#drop");
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
+    m.querySelector("#typed").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target).entries()); typed = d;
+      if (!d.title && !d.isbn) return;
+      status(state.health.claude ? "Searching the Library of Congress and other catalogs; researching online if needed…" : "Searching the Library of Congress and other catalogs…", true);
+      try {
+        const res = await api("/api/lookup", { method: "POST", body: { title: d.title, authors: d.authors.split(",").map((s) => s.trim()).filter(Boolean),
+          publisher: d.publisher, isbn: d.isbn.replace(/\D/g, ""), spineText: b.spineText, designNotes: b.graphicNotes } });
+        status(res.record ? "Found a record." : ""); show(res.record);
+      } catch (err) { status(err.message); }
+    });
+    m.querySelector("#use").addEventListener("click", () => {
+      if (record) update("book", uid, applyRecord(b, record));
+      else if (typed) update("book", uid, { title: typed.title || b.title, authorsText: typed.authors || b.authorsText, publisher: typed.publisher || b.publisher,
+                                            isbn: (typed.isbn || "").replace(/\D/g, ""), catalogStatusRaw: typed.title ? "notFound" : "pending" });
+      close(); toast("Book updated");
+    });
+  });
+}
+
+function confirmDelete(uid) {
+  const b = state.records.book[uid]; if (!b) return;
+  modal(`<h3>Delete this book?</h3><p class="muted" style="margin-top:6px">“${esc(b.title || "Unidentified spine")}” at ${esc(address(b))} will be removed from the catalog on every device. The rest of the shelf is renumbered so addresses stay continuous.</p>
+    <div class="foot"><button class="btn ghost" data-close>Cancel</button><button class="btn danger" id="del">Delete</button></div>`, (m, close) => {
+    m.querySelector("#del").addEventListener("click", () => {
+      const shelfUid = b.shelfUid, pos = b.position;
+      removeRecord("book", uid);
+      for (const o of books().filter((x) => x.shelfUid === shelfUid && x.position > pos)) update("book", o.uid, { position: o.position - 1 });
+      close(); toast("Deleted");
+      if (route().name === "book") history.back();
+    });
+  });
+}
+
+async function relookup(uid, deep) {
+  const b = state.records.book[uid]; if (!b) return;
+  const msg = $("#lookup-msg");
+  if (msg) msg.innerHTML = `<span class="spinner"></span>&nbsp; ${deep ? "Claude is searching library catalogs and publisher records. This can take a minute." : "Searching the Library of Congress and other catalogs…"}`;
+  try {
+    const res = await api("/api/lookup", { method: "POST", body: { title: b.title, authors: String(b.authorsText || "").split(",").map((s) => s.trim()).filter(Boolean),
+      publisher: b.publisher, spineText: b.spineText, designNotes: b.graphicNotes, isbn: b.isbn, deep } });
+    if (res.record) { update("book", uid, applyRecord(b, res.record)); toast("Catalog record updated"); }
+    else { if (!b.lcCallNumber) update("book", uid, { catalogStatusRaw: "notFound" }); if ($("#lookup-msg")) $("#lookup-msg").textContent = "No catalog record found."; }
+  } catch (e) { if ($("#lookup-msg")) $("#lookup-msg").textContent = e.message; }
+}
+
+/* ============================================================
+   Event delegation
+   ============================================================ */
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-act],[data-open],[data-mode],[data-sort],[data-layout],[data-more],[data-example],[data-fmode],[data-fullcase],[data-jump],.shelf .sw");
+  if (!t) return;
+  const c = state.catalog;
+  if (t.dataset.open) return go(`book/${t.dataset.open}`);
+  if (t.dataset.mode) { c.mode = t.dataset.mode; return render(); }
+  if (t.dataset.sort) { c.sort = t.dataset.sort; return renderResults() || render(); }
+  if (t.dataset.layout) { c.layout = t.dataset.layout; return render(); }
+  if (t.hasAttribute("data-more")) { c.limit += 300; return renderResults(); }
+  if (t.dataset.example) { e.preventDefault(); c.q = t.dataset.example; $("#q").value = c.q; return askAI(); }
+  if (t.dataset.fmode) { const [uid] = route().arg.split("/"); return go(`finder/${uid || ""}${t.dataset.fmode === "photo" ? "/photo" : ""}`); }
+  if (t.dataset.fullcase) return go(`bookcase/${t.dataset.fullcase}`);
+  if (t.dataset.jump) { state.review.index = Number(t.dataset.jump); return render(); }
+  if (t.matches(".shelf .sw")) return go(`book/${t.dataset.book}`);
+  const uid = t.dataset.uid;
+  switch (t.dataset.act) {
+    case "edit": return openEditor(uid);
+    case "identify": return openIdentify(uid);
+    case "delete": return confirmDelete(uid);
+    case "verify": update("book", uid, { verified: !state.records.book[uid].verified }); return toast(state.records.book[uid].verified ? "Confirmed" : "Marked unconfirmed");
+    case "lookup": return relookup(uid, false);
+    case "research": return relookup(uid, true);
+    case "review-confirm": return reviewConfirm(uid);
+    case "review-next": return reviewStep(1);
+    case "review-prev": return reviewStep(-1);
+    case "review-restart": state.review.index = 0; return render();
+    case "sync-now": return sync().then(() => toast("Synced"));
+    case "signout": return signOut();
+    case "export": {
+      const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), library: state.library?.name, records: state.records }, null, 2)], { type: "application/json" });
+      const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `Shelfmark catalog ${new Date().toISOString().slice(0, 10)}.json` });
+      return a.click();
+    }
+  }
+});
+
+/* ============================================================
+   Start
+   ============================================================ */
+fetch("/api/health").then((r) => r.json()).then((h) => { state.health = h; if (state.token) render(); }).catch(() => {});
+render();
+if (state.token) sync();
