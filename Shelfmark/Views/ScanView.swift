@@ -10,6 +10,7 @@ struct ScanView: View {
     @Environment(ScanQueue.self) private var queue
     @Environment(Router.self) private var router
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
+    @Query(sort: \Room.sortOrder) private var rooms: [Room]
 
     @State private var selectedCase: Bookcase?
     @State private var selectedShelf: Shelf?
@@ -90,7 +91,8 @@ struct ScanView: View {
                 Button("OK") { loadError = nil }
             } message: { Text(loadError ?? "") }
             .onAppear {
-                if selectedCase == nil { selectedCase = bookcases.first }
+                LibraryLayout.ensureDefault(context)
+                if selectedCase == nil { selectedCase = LibraryLayout.orderedBookcases(rooms, all: bookcases).first }
                 if selectedShelf == nil { selectedShelf = selectedCase?.orderedShelves.first }
             }
         }
@@ -110,7 +112,7 @@ struct ScanView: View {
     private var caseChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                ForEach(bookcases) { bc in
+                ForEach(LibraryLayout.orderedBookcases(rooms, all: bookcases)) { bc in
                     Button {
                         withAnimation(.snappy) {
                             selectedCase = bc
@@ -120,6 +122,10 @@ struct ScanView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(bc.code).font(Theme.display(28))
                             Text(bc.name).font(.caption).lineLimit(1)
+                            if rooms.count > 1 || (bc.cluster?.room?.clusters.count ?? 0) > 1 {
+                                Text(bc.cluster?.fullName ?? bc.roomName)
+                                    .font(Theme.mono(9, weight: .bold)).lineLimit(1).opacity(0.7)
+                            }
                         }
                         .frame(width: 96, alignment: .leading)
                         .padding(12)

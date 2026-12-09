@@ -223,6 +223,8 @@ final class SyncManager {
             seen.insert(uid)
         }
         var changed = false
+        for x in (try? context.fetch(FetchDescriptor<Room>())) ?? [] { let o = x.uid; fix(&x.uid); changed = changed || o != x.uid }
+        for x in (try? context.fetch(FetchDescriptor<Cluster>())) ?? [] { let o = x.uid; fix(&x.uid); changed = changed || o != x.uid }
         for x in (try? context.fetch(FetchDescriptor<Bookcase>())) ?? [] { let o = x.uid; fix(&x.uid); changed = changed || o != x.uid }
         for x in (try? context.fetch(FetchDescriptor<Shelf>())) ?? [] { let o = x.uid; fix(&x.uid); changed = changed || o != x.uid }
         for x in (try? context.fetch(FetchDescriptor<ShelfPhoto>())) ?? [] { let o = x.uid; fix(&x.uid); changed = changed || o != x.uid }
@@ -244,9 +246,15 @@ final class SyncManager {
             guard !uid.isEmpty else { return }
             out["\(kind):\(uid)"] = Entry(kind: kind, uid: uid, data: data, hash: Self.fingerprint(data))
         }
+        for r in (try? context.fetch(FetchDescriptor<Room>())) ?? [] {
+            add("room", r.uid, ["name": r.name, "sortOrder": r.sortOrder, "createdAt": ms(r.createdAt)])
+        }
+        for k in (try? context.fetch(FetchDescriptor<Cluster>())) ?? [] {
+            add("cluster", k.uid, ["roomUid": k.room?.uid ?? "", "name": k.name, "sortOrder": k.sortOrder])
+        }
         for c in (try? context.fetch(FetchDescriptor<Bookcase>())) ?? [] {
-            add("bookcase", c.uid, ["name": c.name, "code": c.code, "room": c.room, "sortOrder": c.sortOrder,
-                                    "shelfCount": c.shelfCount, "createdAt": ms(c.createdAt)])
+            add("bookcase", c.uid, ["name": c.name, "code": c.code, "room": c.roomName, "sortOrder": c.sortOrder,
+                                    "shelfCount": c.shelfCount, "createdAt": ms(c.createdAt), "clusterUid": c.cluster?.uid ?? ""])
         }
         for s in (try? context.fetch(FetchDescriptor<Shelf>())) ?? [] {
             add("shelf", s.uid, ["bookcaseUid": s.bookcase?.uid ?? "", "number": s.number,
@@ -287,9 +295,11 @@ final class SyncManager {
 
     /// Applies server changes, parents before children. Returns the keys touched.
     private func apply(_ changes: [[String: Any]], context: ModelContext) -> [String] {
-        let order = ["bookcase": 0, "shelf": 1, "photo": 2, "book": 3]
+        let order = ["room": 0, "cluster": 1, "bookcase": 2, "shelf": 3, "photo": 4, "book": 5]
         let sorted = changes.sorted { (order[$0["kind"] as? String ?? ""] ?? 9) < (order[$1["kind"] as? String ?? ""] ?? 9) }
 
+        var rooms = Dictionary(((try? context.fetch(FetchDescriptor<Room>())) ?? []).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
+        var clusters = Dictionary(((try? context.fetch(FetchDescriptor<Cluster>())) ?? []).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         var cases = Dictionary(((try? context.fetch(FetchDescriptor<Bookcase>())) ?? []).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         var shelves = Dictionary(((try? context.fetch(FetchDescriptor<Shelf>())) ?? []).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         var photos = Dictionary(((try? context.fetch(FetchDescriptor<ShelfPhoto>())) ?? []).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
@@ -303,6 +313,21 @@ final class SyncManager {
             let d = c["data"] as? [String: Any] ?? [:]
 
             switch kind {
+            case "room":
+                if deleted { if let x = rooms.removeValue(forKey: uid) { context.delete(x) }; continue }
+                let x = rooms[uid] ?? {
+                    let n = Room(name: "", sortOrder: 0); n.uid = uid; context.insert(n); rooms[uid] = n; return n
+                }()
+                x.name = str(d, "name"); x.sortOrder = int(d, "sortOrder")
+
+            case "cluster":
+                if deleted { if let x = clusters.removeValue(forKey: uid) { context.delete(x) }; continue }
+                let x = clusters[uid] ?? {
+                    let n = Cluster(sortOrder: 0); n.uid = uid; context.insert(n); clusters[uid] = n; return n
+                }()
+                x.name = str(d, "name"); x.sortOrder = int(d, "sortOrder")
+                x.room = rooms[str(d, "roomUid")] ?? x.room
+
             case "bookcase":
                 if deleted { if let x = cases.removeValue(forKey: uid) { context.delete(x) }; continue }
                 let x = cases[uid] ?? {
@@ -311,6 +336,7 @@ final class SyncManager {
                 }()
                 x.name = str(d, "name"); x.code = str(d, "code"); x.room = str(d, "room")
                 x.sortOrder = int(d, "sortOrder"); x.shelfCount = max(int(d, "shelfCount"), 1)
+                x.cluster = clusters[str(d, "clusterUid")] ?? x.cluster
 
             case "shelf":
                 if deleted { if let x = shelves.removeValue(forKey: uid) { context.delete(x) }; continue }

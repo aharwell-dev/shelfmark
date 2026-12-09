@@ -4,14 +4,15 @@
 /* ============================================================
    State, persistence, API
    ============================================================ */
-const KINDS = ["bookcase", "shelf", "photo", "book"];
+const KINDS = ["room", "cluster", "bookcase", "shelf", "photo", "book"];
+const emptyRecords = () => ({ room: {}, cluster: {}, bookcase: {}, shelf: {}, photo: {}, book: {} });
 const LS = { token: "sm.token", cache: "sm.cache", pending: "sm.pending", lib: "sm.library" };
 
 const state = {
   token: localStorage.getItem(LS.token) || "",
   library: JSON.parse(localStorage.getItem(LS.lib) || "null"),
   cursor: 0,
-  records: { bookcase: {}, shelf: {}, photo: {}, book: {} },
+  records: emptyRecords(),
   pending: JSON.parse(localStorage.getItem(LS.pending) || "[]"),
   health: { claude: false },
   lastSync: null, syncing: false, syncError: null,
@@ -23,7 +24,7 @@ const state = {
 (function loadCache() {
   try {
     const c = JSON.parse(localStorage.getItem(LS.cache) || "null");
-    if (c && c.library === state.library?.libraryId) { state.cursor = c.cursor || 0; state.records = c.records; }
+    if (c && c.library === state.library?.libraryId) { state.cursor = c.cursor || 0; state.records = { ...emptyRecords(), ...c.records }; }
   } catch {}
 })();
 
@@ -108,7 +109,18 @@ function queue(kind, uid, change) {
    ============================================================ */
 const all = (kind) => Object.values(state.records[kind]);
 const books = () => all("book");
-const cases = () => all("bookcase").sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+const bySort = (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+const rooms = () => all("room").sort(bySort);
+const clustersOf = (room) => all("cluster").filter((c) => c.roomUid === room.uid).sort(bySort);
+const casesIn = (cluster) => all("bookcase").filter((b) => b.clusterUid === cluster.uid).sort(bySort);
+const roomOfCase = (bc) => { const c = state.records.cluster[bc?.clusterUid]; return c && state.records.room[c.roomUid]; };
+const clusterName = (c) => c.name || `Cluster ${(c.sortOrder ?? 0) + 1}`;
+/** Every bookcase in walking order: room by room, cluster by cluster, then any not yet placed. */
+function cases() {
+  const placed = rooms().flatMap((r) => clustersOf(r).flatMap(casesIn));
+  const seen = new Set(placed.map((b) => b.uid));
+  return [...placed, ...all("bookcase").filter((b) => !seen.has(b.uid)).sort(bySort)];
+}
 const shelvesOf = (bc) => all("shelf").filter((s) => s.bookcaseUid === bc.uid).sort((a, b) => a.number - b.number);
 const booksOn = (shelf) => books().filter((b) => b.shelfUid === shelf.uid).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
 const shelfOf = (b) => state.records.shelf[b.shelfUid];
@@ -122,7 +134,8 @@ function address(b) {
 function describe(b) {
   const s = shelfOf(b), c = caseOf(s);
   if (!s || !c) return "Not yet shelved";
-  return `${c.name}${c.room ? ` in ${c.room}` : ""}, shelf ${s.number} from the top, book ${b.position} from the left`;
+  const room = roomOfCase(c)?.name || c.room;
+  return `${c.name}${room ? ` in ${room}` : ""}, shelf ${s.number} from the top, book ${b.position} from the left`;
 }
 const subjectsOf = (b) => String(b.subjectsText || "").split("|").map((s) => s.trim()).filter(Boolean);
 const statusOf = (b) => b.catalogStatusRaw || "pending";
@@ -315,7 +328,7 @@ function renderSignIn(code = "") {
       if (!res.ok) throw new Error(data.error);
       state.token = data.token; state.library = { libraryId: data.libraryId, name: data.name };
       localStorage.setItem(LS.token, data.token); localStorage.setItem(LS.lib, JSON.stringify(state.library));
-      state.records = { bookcase: {}, shelf: {}, photo: {}, book: {} }; state.cursor = 0; state.pending = [];
+      state.records = emptyRecords(); state.cursor = 0; state.pending = [];
       history.replaceState(null, "", "#/catalog");
       await sync(); render();
     } catch (err) { $("#signin-msg").textContent = err.message; }
@@ -330,7 +343,7 @@ function renderSignIn(code = "") {
 
 function signOut(callServer = true) {
   if (callServer) api("/api/logout", { method: "POST" }).catch(() => {});
-  state.token = ""; state.library = null; state.records = { bookcase: {}, shelf: {}, photo: {}, book: {} }; state.cursor = 0; state.pending = [];
+  state.token = ""; state.library = null; state.records = emptyRecords(); state.cursor = 0; state.pending = [];
   Object.values(LS).forEach((k) => localStorage.removeItem(k));
   location.hash = "#/catalog"; render();
 }
@@ -383,7 +396,8 @@ function keywordResults() {
   const c = state.catalog;
   const terms = c.q.toLowerCase().split(/\s+/).filter(Boolean);
   let list = books().filter((b) => { const blob = searchBlob(b); return terms.every((t) => blob.includes(t)); });
-  const loc = (b) => { const s = shelfOf(b), bc = caseOf(s); return `${String(bc?.sortOrder ?? 999).padStart(4, "0")}-${String(s?.number ?? 0).padStart(3, "0")}-${String(b.position ?? 0).padStart(4, "0")}`; };
+  const order = Object.fromEntries(cases().map((c, i) => [c.uid, i]));
+  const loc = (b) => { const s = shelfOf(b), bc = caseOf(s); return `${String(order[bc?.uid] ?? 999).padStart(4, "0")}-${String(s?.number ?? 0).padStart(3, "0")}-${String(b.position ?? 0).padStart(4, "0")}`; };
   const sorts = {
     call: (a, b) => cmp(callSortKey(a.lcCallNumber), callSortKey(b.lcCallNumber)),
     title: (a, b) => String(a.title).localeCompare(String(b.title)),
@@ -567,16 +581,39 @@ function shelfHTML(shelf, bc, k, shelfH, target) {
     }).join("")}</div>`;
 }
 
-function casesHTML(list, target, { caseW = 300, shelfH = 78 } = {}) {
-  return `<div class="cases">${list.map((bc) => {
-    const shelves = shelvesOf(bc);
-    const fullest = Math.max(...shelves.map((s) => booksOn(s).reduce((a, b) => a + drawingWidth(b), 0)), 0.0001);
-    const k = Math.min((caseW - 12) / fullest, 40 / 0.08 * (caseW / 300));
-    const hot = target && caseOf(shelfOf(target))?.uid === bc.uid;
-    return `<div class="case ${hot ? "hot" : ""} ${target && !hot ? "dim" : ""}" data-case="${bc.uid}">
-      <h3 data-fullcase="${bc.uid}" title="Open the whole bookcase"><span class="code">${esc(bc.code)}</span><div><small>${esc(bc.name)}</small><em>${esc(bc.room || "")}</em></div><span class="muted" style="font-size:13px">⤢</span></h3>
-      <div class="carcass ${target ? "dimbooks" : ""}" style="width:${caseW + 16}px">${shelves.map((s) => shelfHTML(s, bc, k, shelfH, target)).join("")}</div></div>`;
-  }).join("")}</div>`;
+function caseHTML(bc, target, { caseW = 300, shelfH = 78 } = {}) {
+  const shelves = shelvesOf(bc);
+  const fullest = Math.max(...shelves.map((s) => booksOn(s).reduce((a, b) => a + drawingWidth(b), 0)), 0.0001);
+  const k = Math.min((caseW - 12) / fullest, 40 / 0.08 * (caseW / 300));
+  const hot = target && caseOf(shelfOf(target))?.uid === bc.uid;
+  return `<div class="case ${hot ? "hot" : ""} ${target && !hot ? "dim" : ""}" data-case="${bc.uid}">
+    <h3 data-fullcase="${bc.uid}" title="Open the whole bookcase"><span class="code">${esc(bc.code)}</span><div><small>${esc(bc.name)}</small></div><span class="muted" style="font-size:13px">⤢</span></h3>
+    <div class="carcass ${target ? "dimbooks" : ""}" style="width:${caseW + 16}px">${shelves.map((s) => shelfHTML(s, bc, k, shelfH, target)).join("")}</div></div>`;
+}
+
+function casesHTML(list, target, opts = {}) {
+  return `<div class="cases">${list.map((bc) => caseHTML(bc, target, opts)).join("")}</div>`;
+}
+
+/** Rooms stacked down the canvas; clusters side by side within each room, set further apart than bookcases. */
+function layoutHTML(target) {
+  const rs = rooms();
+  if (!rs.length) return casesHTML(cases(), target);
+  const targetRoom = target ? roomOfCase(caseOf(shelfOf(target)))?.uid : null;
+  const placed = new Set();
+  const body = rs.map((r) => {
+    const cl = clustersOf(r);
+    return `<section class="room ${target && targetRoom !== r.uid ? "dim" : ""} ${targetRoom === r.uid ? "hot" : ""}">
+      <h2 class="roomname">${esc(r.name)} <span>${cl.reduce((a, c) => a + casesIn(c).length, 0)} bookcases</span></h2>
+      <div class="clusters">${cl.map((c) => {
+        const list = casesIn(c); list.forEach((b) => placed.add(b.uid));
+        const named = cl.length > 1 || c.name;
+        return `<div class="cluster">${named ? `<div class="clustername">${esc(clusterName(c))}</div>` : ""}
+          <div class="clustercases">${list.length ? list.map((bc) => caseHTML(bc, target)).join("") : `<div class="emptycluster">empty cluster</div>`}</div></div>`;
+      }).join("")}</div></section>`;
+  }).join("");
+  const rest = all("bookcase").filter((b) => !placed.has(b.uid));
+  return `<div class="layout">${body}${rest.length ? `<section class="room"><div class="clustercases">${rest.map((bc) => caseHTML(bc, target)).join("")}</div></section>` : ""}</div>`;
 }
 
 /** Pan and zoom with the cursor or fingers as the anchor. Content is laid out once; zoom is a GPU transform. */
@@ -674,7 +711,7 @@ function viewFinder(main, arg) {
       <div class="spacer"></div>
       <div class="seg"><button data-fmode="plan" class="${mode === "plan" ? "on" : ""}">Plan</button><button data-fmode="photo" class="${mode === "photo" ? "on" : ""}" ${target ? "" : "disabled"}>Photo</button></div>
     </div>
-    ${mode === "plan" ? `<div class="canvas" id="canvas"><div class="stage" id="stage">${cases().length ? casesHTML(cases(), target) : `<p class="muted" style="padding:60px">No bookcases yet.</p>`}</div>${zoomCtl}</div>`
+    ${mode === "plan" ? `<div class="canvas" id="canvas"><div class="stage" id="stage">${cases().length ? layoutHTML(target) : `<p class="muted" style="padding:60px">No bookcases yet.</p>`}</div>${zoomCtl}</div>`
       : `<div class="photoview">${photoFinderHTML(target)}</div>`}
   </div>`;
 
@@ -790,13 +827,17 @@ function viewReview(main, arg) {
 }
 
 function viewReviewPicker(main) {
-  const rows = cases().map((bc) => `<div class="card" style="margin-bottom:14px"><div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px"><span class="display signal" style="font-size:28px">${esc(bc.code)}</span><b>${esc(bc.name)}</b></div>
+  const caseCard = (bc) => `<div class="card" style="margin-bottom:14px"><div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px"><span class="display signal" style="font-size:28px">${esc(bc.code)}</span><b>${esc(bc.name)}</b></div>
     ${shelvesOf(bc).filter((s) => booksOn(s).length).map((s) => {
       const l = booksOn(s), v = l.filter((b) => b.verified).length;
       return `<a class="brow" href="#/review/${s.uid}" style="margin-bottom:8px"><span class="mono" style="width:40px">${esc(bc.code)}-${s.number}</span>
         <div class="meta"><div class="pb"><i style="width:${v / l.length * 100}%"></i></div></div><span class="mono muted" style="font-size:12px">${v}/${l.length} confirmed</span></a>`;
-    }).join("") || '<p class="muted">No scanned shelves.</p>'}</div>`).join("");
-  main.innerHTML = `<div class="page"><h1 class="title">Review</h1><p class="muted" style="margin-bottom:18px">Step across a shelf one book at a time and confirm each identification.</p>${rows || '<p class="muted">No bookcases yet.</p>'}</div>`;
+    }).join("") || '<p class="muted">No scanned shelves.</p>'}</div>`;
+  const rs = rooms();
+  const grouped = rs.length > 1
+    ? rs.map((r) => { const list = clustersOf(r).flatMap(casesIn); return list.length ? `<h2 class="display" style="font-size:26px;margin:22px 0 12px">${esc(r.name)}</h2>${list.map(caseCard).join("")}` : ""; }).join("")
+    : cases().map(caseCard).join("");
+  main.innerHTML = `<div class="page"><h1 class="title">Review</h1><p class="muted" style="margin-bottom:18px">Step across a shelf one book at a time and confirm each identification.</p>${grouped || '<p class="muted">No bookcases yet.</p>'}</div>`;
   state.review.shelf = null;
 }
 
@@ -838,7 +879,7 @@ function viewSettings(main) {
     <div class="grid2">
       <div class="card"><div class="label" style="margin-bottom:10px">Library</div>
         <dl class="kv"><dt>NAME</dt><dd>${esc(state.library?.name || "")}</dd><dt>BOOKS</dt><dd>${books().length}</dd>
-          <dt>BOOKCASES</dt><dd>${cases().length}</dd><dt>SERVER</dt><dd>${esc(location.host)}</dd>
+          <dt>ROOMS</dt><dd>${rooms().length || 1}</dd><dt>BOOKCASES</dt><dd>${cases().length}</dd><dt>SERVER</dt><dd>${esc(location.host)}</dd>
           <dt>SYNC</dt><dd>${state.syncError ? `Offline (${esc(state.syncError)})` : state.lastSync ? `Last synced ${state.lastSync.toLocaleTimeString()}` : "—"}</dd>
           <dt>AI FEATURES</dt><dd>${state.health.claude ? "On" : "Off: the server has no Claude API key"}</dd></dl>
         <div class="actions" style="margin-top:18px"><button class="btn ghost" data-act="sync-now">Sync now</button><button class="btn ghost" data-act="export">Export catalog (JSON)</button></div></div>

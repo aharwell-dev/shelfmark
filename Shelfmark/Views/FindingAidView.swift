@@ -8,6 +8,7 @@ struct FindingAidView: View {
     @Environment(Router.self) private var router
     @Environment(\.modelContext) private var context
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
+    @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @Query private var books: [Book]
 
     @State private var mode: Mode = .plan
@@ -15,6 +16,10 @@ struct FindingAidView: View {
     @State private var zoom: CGFloat = 1
     @State private var inspected: Book?
     @State private var focusToken = 0
+    @State private var fitToken = 0
+    /// Where the highlighted book's bookcase sits on the canvas, measured after layout.
+    @State private var targetFrame: CGRect?
+    @State private var wantsFocus = true
 
     enum Mode: String, CaseIterable, Identifiable { case plan = "Plan", photo = "Photo"; var id: String { rawValue } }
 
@@ -116,45 +121,101 @@ struct FindingAidView: View {
     // MARK: Plan (elevation)
 
     private var planView: some View {
-        GeometryReader { geo in
-            ZoomableScrollView(zoom: $zoom, minZoom: minZoom, maxZoom: maxZoom,
-                               focusX: targetCaseCenterX, focusToken: focusToken) { z in
-                HStack(alignment: .bottom, spacing: 26 * z) {
-                    ForEach(bookcases) { bc in
-                        BookcaseElevation(bookcase: bc, target: target, zoom: z) { inspected = $0 }
-                    }
-                }
-                .padding(.horizontal, 30)
-                .padding(.top, 70)       // room for the location flag above the top shelf
+        ZoomableScrollView(zoom: $zoom, minZoom: minZoom, maxZoom: maxZoom,
+                           focusRect: targetFrame, focusToken: focusToken, fitToken: fitToken) { z in
+            layoutCanvas(z)
+                .padding(.horizontal, 40)
+                .padding(.top, 30)
                 .padding(.bottom, 30)
+                .coordinateSpace(name: "finderCanvas")
+                .onPreferenceChange(TargetFrameKey.self) { frame in
+                    targetFrame = frame
+                    // Center on the bookcase once its position is known.
+                    if wantsFocus, frame != nil { wantsFocus = false; focusToken += 1 }
+                }
                 // The canvas is hosted in UIKit, so pass along what its views read from the environment.
                 .environment(router)
                 .modelContext(context)
                 .tint(Theme.signal)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                zoomControls(fit: fitZoom(width: geo.size.width))
-            }
-            .onAppear { focusToken += 1 }
-            .onChange(of: router.highlighted) { _, _ in focusToken += 1 }
+        }
+        .overlay(alignment: .bottomTrailing) { zoomControls(fit: 0) }
+        .onAppear {
+            LibraryLayout.ensureDefault(context)
+            if target == nil { fitToken += 1 } else { wantsFocus = true; focusToken += 1 }
+        }
+        .onChange(of: router.highlighted) { _, new in
+            wantsFocus = new != nil
+            if new != nil { focusToken += 1 }
         }
     }
 
-    /// Horizontal center of the bookcase holding the highlighted book, at the current zoom.
-    private var targetCaseCenterX: CGFloat? {
-        guard let bc = target?.shelf?.bookcase, let i = bookcases.firstIndex(of: bc) else { return nil }
-        let z = effectiveZoom
-        return 30 + CGFloat(i) * (296 + 26) * z + 148 * z
+    /// Rooms stacked down the canvas; within each, clusters side by side with wider gaps between
+    /// them than between the bookcases of one cluster.
+    private func layoutCanvas(_ z: CGFloat) -> some View {
+        let unplaced = bookcases.filter { $0.cluster == nil }
+        return VStack(alignment: .leading, spacing: 56 * z) {
+            ForEach(rooms) { room in
+                VStack(alignment: .leading, spacing: 10 * z) {
+                    if rooms.count > 1 || !room.name.isEmpty {
+                        roomHeader(room, z: z)
+                    }
+                    HStack(alignment: .bottom, spacing: 72 * z) {
+                        ForEach(room.orderedClusters) { cluster in
+                            VStack(alignment: .leading, spacing: 6 * z) {
+                                if room.clusters.count > 1 || !cluster.name.isEmpty {
+                                    Text(cluster.displayName.uppercased())
+                                        .font(Theme.mono(11 * min(z, 1.6), weight: .bold))
+                                        .tracking(1.2)
+                                        .foregroundStyle(Theme.inkMuted)
+                                        .padding(.bottom, 4 * z)
+                                        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+                                }
+                                HStack(alignment: .bottom, spacing: 26 * z) {
+                                    if cluster.bookcases.isEmpty {
+                                        Text("empty cluster")
+                                            .font(Theme.mono(10 * min(z, 1.5)))
+                                            .foregroundStyle(Theme.inkMuted)
+                                            .frame(width: 140 * z, height: 120 * z)
+                                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4])))
+                                    }
+                                    ForEach(cluster.orderedBookcases) { bc in elevation(bc, z: z) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !unplaced.isEmpty {
+                HStack(alignment: .bottom, spacing: 26 * z) {
+                    ForEach(unplaced) { bc in elevation(bc, z: z) }
+                }
+            }
+        }
     }
 
-    /// The zoom at which every bookcase fits across the screen.
-    private func fitZoom(width: CGFloat) -> CGFloat {
-        let n = CGFloat(max(bookcases.count, 1))
-        let natural = n * (280 + 16) + (n - 1) * 26     // case widths and gaps at zoom 1
-        return clampZoom((width - 60) / natural)
+    private func roomHeader(_ room: Room, z: CGFloat) -> some View {
+        let hot = target?.shelf?.bookcase?.cluster?.room == room
+        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(room.name).font(Theme.display(30 * min(z, 1.6)))
+                .foregroundStyle(hot ? Theme.signal : Theme.ink)
+            Text("\(room.bookcases.count) bookcase\(room.bookcases.count == 1 ? "" : "s")")
+                .font(Theme.mono(11 * min(z, 1.5))).foregroundStyle(Theme.inkMuted)
+        }
+        .opacity(target != nil && !hot ? 0.45 : 1)
     }
 
-    private func zoomControls(fit: CGFloat) -> some View {
+    private func elevation(_ bc: Bookcase, z: CGFloat) -> some View {
+        BookcaseElevation(bookcase: bc, target: target, zoom: z) { inspected = $0 }
+            .background {
+                if target?.shelf?.bookcase == bc {
+                    GeometryReader { g in
+                        Color.clear.preference(key: TargetFrameKey.self, value: g.frame(in: .named("finderCanvas")))
+                    }
+                }
+            }
+    }
+
+    private func zoomControls(fit _: CGFloat) -> some View {
         VStack(spacing: 0) {
             Button { zoom = clampZoom(zoom * 1.4) } label: {
                 Image(systemName: "plus").frame(width: 44, height: 40)
@@ -164,7 +225,7 @@ struct FindingAidView: View {
                 Image(systemName: "minus").frame(width: 44, height: 40)
             }
             Divider().frame(width: 44)
-            Button { zoom = fit; focusToken += 1 } label: {
+            Button { fitToken += 1 } label: {
                 Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 44, height: 40)
             }
             .accessibilityLabel("Fit all bookcases")
@@ -272,7 +333,6 @@ struct BookcaseElevation: View {
                 .foregroundStyle(containsTarget ? Theme.signal : Theme.ink)
             VStack(alignment: .leading, spacing: 0) {
                 Text(bookcase.name).font(.subheadline.weight(.bold)).lineLimit(1)
-                if !bookcase.room.isEmpty { Text(bookcase.room).font(.caption).foregroundStyle(Theme.inkMuted) }
             }
             Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .font(.caption.weight(.bold)).foregroundStyle(Theme.inkMuted)
@@ -443,4 +503,10 @@ struct PhotoFinder: View {
                                                      : "This book was added without a shelf photograph."))
         }
     }
+}
+
+/// Reports where the highlighted book's bookcase is drawn on the Finder canvas.
+private struct TargetFrameKey: PreferenceKey {
+    static var defaultValue: CGRect? = nil
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) { value = nextValue() ?? value }
 }

@@ -7,9 +7,24 @@ import UniformTypeIdentifiers
 /// on this or another iPhone.
 struct LibraryArchive: Codable {
     var format = "shelfmark-library"
-    var version = 1
+    var version = 2
     var exportedAt = Date()
     var bookcases: [ArchivedBookcase] = []
+    /// Rooms and clusters (added in version 2; absent in older files).
+    var rooms: [ArchivedRoom]? = nil
+
+    struct ArchivedRoom: Codable {
+        var name: String
+        var sortOrder: Int
+        var clusters: [ArchivedCluster]
+    }
+
+    struct ArchivedCluster: Codable {
+        var name: String
+        var sortOrder: Int
+        /// Positions in `bookcases` of the bookcases in this cluster, in order.
+        var bookcaseIndexes: [Int]
+    }
 
     struct ArchivedBookcase: Codable {
         var name, code, room: String
@@ -69,6 +84,13 @@ struct LibraryArchive: Codable {
                         books: shelf.orderedBooks.map(archived))
                 })
         }
+        let roomList = try context.fetch(FetchDescriptor<Room>(sortBy: [SortDescriptor(\.sortOrder)]))
+        archive.rooms = roomList.map { room in
+            ArchivedRoom(name: room.name, sortOrder: room.sortOrder, clusters: room.orderedClusters.map { c in
+                ArchivedCluster(name: c.name, sortOrder: c.sortOrder,
+                                bookcaseIndexes: c.orderedBookcases.compactMap { bc in cases.firstIndex { $0 === bc } })
+            })
+        }
         return archive
     }
 
@@ -111,11 +133,13 @@ struct LibraryArchive: Codable {
         let existing = try context.fetch(FetchDescriptor<Bookcase>())
         if replacing {
             for bc in existing { context.delete(bc) }
+            for r in try context.fetch(FetchDescriptor<Room>()) { context.delete(r) }
             try context.save()
         }
         var usedCodes = Set(replacing ? [] : existing.map(\.code))
         let orderOffset = replacing ? 0 : (existing.map(\.sortOrder).max() ?? -1) + 1
 
+        var created: [Bookcase] = []
         for a in bookcases {
             var code = a.code
             var n = 2
@@ -126,6 +150,7 @@ struct LibraryArchive: Codable {
                               shelfCount: a.shelfCount)
             bc.createdAt = a.createdAt
             context.insert(bc)
+            created.append(bc)
 
             for s in a.shelves {
                 let shelf = Shelf(number: s.number)
@@ -162,7 +187,21 @@ struct LibraryArchive: Codable {
                 }
             }
         }
+        // Rooms and clusters (files from before version 2 get the default layout instead).
+        let existingRooms = try context.fetch(FetchDescriptor<Room>())
+        let roomOffset = replacing ? 0 : (existingRooms.map(\.sortOrder).max() ?? -1) + 1
+        for r in rooms ?? [] {
+            let room = Room(name: r.name, sortOrder: r.sortOrder + roomOffset)
+            context.insert(room)
+            for c in r.clusters {
+                let cluster = Cluster(name: c.name, sortOrder: c.sortOrder)
+                cluster.room = room
+                context.insert(cluster)
+                for i in c.bookcaseIndexes where created.indices.contains(i) { LibraryLayout.assign(created[i], to: cluster) }
+            }
+        }
         try context.save()
+        LibraryLayout.ensureDefault(context)
     }
 }
 

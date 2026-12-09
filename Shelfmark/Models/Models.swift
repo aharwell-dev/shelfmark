@@ -20,6 +20,9 @@ final class Bookcase {
     @Relationship(deleteRule: .cascade, inverse: \Shelf.bookcase)
     var shelves: [Shelf] = []
 
+    /// The group of bookcases this one stands with, inside a room.
+    var cluster: Cluster?
+
     init(name: String, code: String, room: String = "", sortOrder: Int, shelfCount: Int) {
         self.name = name
         self.code = code
@@ -34,6 +37,9 @@ final class Bookcase {
 
     var bookCount: Int { shelves.reduce(0) { $0 + $1.books.count } }
 
+    /// The room's name, from the room this bookcase's cluster belongs to.
+    var roomName: String { cluster?.room?.name ?? room }
+
     /// Creates or removes shelves so the case has exactly `shelfCount` shelves.
     func syncShelves(in context: ModelContext) {
         let existing = Set(shelves.map(\.number))
@@ -45,6 +51,55 @@ final class Bookcase {
         for shelf in shelves where shelf.number > shelfCount && shelf.books.isEmpty {
             context.delete(shelf)
         }
+    }
+}
+
+// MARK: - Room and Cluster
+
+/// A room in the home, holding one or more clusters of bookcases.
+@Model
+final class Room {
+    var uid: String = ""
+    var name: String
+    var sortOrder: Int
+    var createdAt: Date
+
+    @Relationship(deleteRule: .cascade, inverse: \Cluster.room)
+    var clusters: [Cluster] = []
+
+    init(name: String, sortOrder: Int) {
+        self.name = name
+        self.sortOrder = sortOrder
+        self.createdAt = .now
+    }
+
+    var orderedClusters: [Cluster] { clusters.sorted { $0.sortOrder < $1.sortOrder } }
+    var bookcases: [Bookcase] { orderedClusters.flatMap(\.orderedBookcases) }
+}
+
+/// Bookcases that stand together within a room, such as one wall or an alcove.
+@Model
+final class Cluster {
+    var uid: String = ""
+    var name: String
+    var sortOrder: Int
+    var room: Room?
+
+    @Relationship(deleteRule: .nullify, inverse: \Bookcase.cluster)
+    var bookcases: [Bookcase] = []
+
+    init(name: String = "", sortOrder: Int) {
+        self.name = name
+        self.sortOrder = sortOrder
+    }
+
+    var orderedBookcases: [Bookcase] { bookcases.sorted { $0.sortOrder < $1.sortOrder } }
+    /// The cluster's name, or "Cluster 2" when it hasn't been named.
+    var displayName: String { name.isEmpty ? "Cluster \(sortOrder + 1)" : name }
+    /// "Living room › North wall", or just the room when it has only one unnamed cluster.
+    var fullName: String {
+        let r = room?.name ?? "Room"
+        return (room?.clusters.count ?? 1) <= 1 && name.isEmpty ? r : "\(r) › \(displayName)"
     }
 }
 
@@ -213,7 +268,7 @@ final class Book {
     /// A spoken-style version of the address for the finding aid.
     var addressDescription: String {
         guard let shelf, let bookcase = shelf.bookcase else { return "Not yet shelved" }
-        let room = bookcase.room.isEmpty ? "" : " in \(bookcase.room)"
+        let room = bookcase.roomName.isEmpty ? "" : " in \(bookcase.roomName)"
         return "\(bookcase.name)\(room), shelf \(shelf.number) from the top, book \(position) from the left"
     }
 

@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.modelContext) private var context
     @Environment(Router.self) private var router
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
+    @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @Query private var books: [Book]
 
     @State private var apiKey = AppSettings.apiKey
@@ -32,35 +33,19 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    ForEach(bookcases) { bc in
-                        Button { editingCase = bc } label: {
-                            HStack {
-                                Text(bc.code).font(Theme.display(24)).foregroundStyle(Theme.signal).frame(width: 40, alignment: .leading)
-                                VStack(alignment: .leading) {
-                                    Text(bc.name).foregroundStyle(Theme.ink)
-                                    Text("\(bc.shelfCount) shelves · \(bc.bookCount) books\(bc.room.isEmpty ? "" : " · \(bc.room)")")
-                                        .font(.caption).foregroundStyle(Theme.inkMuted)
-                                }
-                            }
+                    NavigationLink {
+                        RoomsView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Rooms and bookcases")
+                            Text("\(rooms.count) room\(rooms.count == 1 ? "" : "s") · \(bookcases.count) bookcase\(bookcases.count == 1 ? "" : "s")")
+                                .font(.caption).foregroundStyle(Theme.inkMuted)
                         }
                     }
-                    .onDelete { idx in
-                        for i in idx {
-                            if router.highlighted?.shelf?.bookcase == bookcases[i] { router.highlighted = nil }
-                            context.delete(bookcases[i])
-                        }
-                        try? context.save()
-                    }
-                    .onMove { from, to in
-                        var ordered = bookcases
-                        ordered.move(fromOffsets: from, toOffset: to)
-                        for (i, bc) in ordered.enumerated() { bc.sortOrder = i }
-                    }
-                    Button { addingCase = true } label: { Label("Add bookcase", systemImage: "plus") }
                 } header: {
-                    Text("Bookcases")
+                    Text("Library layout")
                 } footer: {
-                    Text("Bookcases appear in the finding aid in this order. Drag to match how they stand in the room.")
+                    Text("Group bookcases into clusters, and clusters into rooms. The finding aid draws them the way they stand.")
                 }
 
                 Section {
@@ -174,7 +159,6 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Theme.ground)
             .navigationTitle("Settings")
-            .toolbar { EditButton() }
             .fileExporter(isPresented: $showExporter, document: exportDoc, contentType: .json,
                           defaultFilename: "Shelfmark Library \(Date().formatted(.iso8601.year().month().day()))") { result in
                 if case .failure(let e) = result { message = "Export failed: \(e.localizedDescription)" }
@@ -277,27 +261,42 @@ struct SettingsView: View {
 struct BookcaseEditor: View {
     let bookcase: Bookcase?
     let nextOrder: Int
+    /// The cluster a new bookcase goes into (defaults to the first cluster of the first room).
+    var preset: Cluster? = nil
     let onSave: (Bookcase) -> Void
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @State private var name = ""
     @State private var code = ""
-    @State private var room = ""
+    @State private var clusterID: PersistentIdentifier?
     @State private var shelves = 5
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Name (e.g. Living room, left)", text: $name)
+                    TextField("Name (e.g. Left of the fireplace)", text: $name)
                     TextField("Code", text: $code)
                         .textInputAutocapitalization(.characters)
                         .font(Theme.mono(17, weight: .bold))
-                    TextField("Room (optional)", text: $room)
                     Stepper("Shelves: \(shelves)", value: $shelves, in: 1...14)
                 } footer: {
                     Text("The code is the first part of every address on this bookcase. Keep it short: A, B, C… or LR1, ST2.")
+                }
+                Section {
+                    Picker("Room and cluster", selection: $clusterID) {
+                        ForEach(rooms) { room in
+                            ForEach(room.orderedClusters) { c in
+                                Text(c.fullName).tag(Optional(c.persistentModelID))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Where it stands")
+                } footer: {
+                    Text("Add rooms and clusters under Settings › Rooms and bookcases.")
                 }
                 Section("Preview") {
                     HStack {
@@ -313,12 +312,15 @@ struct BookcaseEditor: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(code.isEmpty) }
             }
             .onAppear {
+                LibraryLayout.ensureDefault(context)
                 if let bc = bookcase {
-                    name = bc.name; code = bc.code; room = bc.room; shelves = bc.shelfCount
+                    name = bc.name; code = bc.code; shelves = bc.shelfCount
+                    clusterID = bc.cluster?.persistentModelID
                 } else {
                     code = String(Character(UnicodeScalar(UInt8(65 + min(nextOrder, 25)))))
                     name = "Bookcase \(code)"
                 }
+                if clusterID == nil { clusterID = (preset ?? rooms.first?.orderedClusters.first)?.persistentModelID }
             }
         }
     }
@@ -328,12 +330,13 @@ struct BookcaseEditor: View {
         let bc: Bookcase
         if let existing = bookcase {
             bc = existing
-            bc.name = name; bc.code = cleanCode; bc.room = room; bc.shelfCount = shelves
+            bc.name = name; bc.code = cleanCode; bc.shelfCount = shelves
         } else {
-            bc = Bookcase(name: name.isEmpty ? "Bookcase \(cleanCode)" : name, code: cleanCode, room: room,
+            bc = Bookcase(name: name.isEmpty ? "Bookcase \(cleanCode)" : name, code: cleanCode,
                           sortOrder: nextOrder, shelfCount: shelves)
             context.insert(bc)
         }
+        if let id = clusterID, let cluster = context.model(for: id) as? Cluster { LibraryLayout.assign(bc, to: cluster) }
         bc.syncShelves(in: context)
         try? context.save()
         onSave(bc)
@@ -352,7 +355,7 @@ enum CatalogExport {
         for b in sorted {
             lines.append([b.address, b.title, b.subtitle, b.authorsText, b.authorHeading, b.edition,
                           b.publicationPlace, b.publisher, b.year, b.lcCallNumber, b.lcClass, b.callNumberSource,
-                          b.isbn, b.lccn, b.subjectsText, b.shelf?.bookcase?.name ?? "", b.shelf?.bookcase?.room ?? "",
+                          b.isbn, b.lccn, b.subjectsText, b.shelf?.bookcase?.name ?? "", b.shelf?.bookcase?.roomName ?? "",
                           "\(b.shelf?.number ?? 0)", "\(b.position)", b.catalogStatusRaw, b.verified ? "yes" : "no", b.notes]
                 .map(esc).joined(separator: ","))
         }
