@@ -47,6 +47,7 @@ final class SyncManager {
     }()
 
     private var autoTask: Task<Void, Never>?
+    private var saveObserver: NSObjectProtocol?
     private var pendingKick: Task<Void, Never>?
 
     private init() {
@@ -81,6 +82,9 @@ final class SyncManager {
 
     func disconnect() {
         autoTask?.cancel()
+        autoTask = nil
+        if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
+        saveObserver = nil
         token = ""
         cursor = 0
         state = State()
@@ -116,7 +120,8 @@ final class SyncManager {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }
-        NotificationCenter.default.addObserver(forName: ModelContext.didSave, object: nil, queue: .main) { [weak self] _ in
+        if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
+        saveObserver = NotificationCenter.default.addObserver(forName: ModelContext.didSave, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.kick(context: context) }
         }
     }

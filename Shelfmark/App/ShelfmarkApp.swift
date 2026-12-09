@@ -60,7 +60,7 @@ struct RootView: View {
                 .tag(Router.Tab.settings)
         }
         .background(Theme.ground)
-        .task { SyncManager.shared.startAutoSync(context: context) }
+        .task { await SyncManager.shared.startAutoSync(context: context) }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active: Task { await SyncManager.shared.sync(context: context) }
