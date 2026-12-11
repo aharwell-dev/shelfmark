@@ -287,7 +287,8 @@ final class SyncManager {
             "publicationPlace": b.publicationPlace, "authorHeading": b.authorHeading, "callNumberSource": b.callNumberSource,
             "catalogURL": b.catalogURL, "verified": b.verified, "position": b.position,
             "boxX0": b.boxX0, "boxX1": b.boxX1, "boxY0": b.boxY0, "boxY1": b.boxY1, "dateAdded": ms(b.dateAdded),
-            "shelfUid": b.shelf?.uid ?? "", "photoUid": b.photo?.uid ?? ""
+            "shelfUid": b.shelf?.uid ?? "", "photoUid": b.photo?.uid ?? "",
+            "spineTitle": b.spineTitle, "spineAuthors": b.spineAuthors
         ]
     }
 
@@ -396,6 +397,7 @@ final class SyncManager {
         b.publicationPlace = str(d, "publicationPlace"); b.authorHeading = str(d, "authorHeading")
         b.callNumberSource = str(d, "callNumberSource"); b.catalogURL = str(d, "catalogURL")
         b.verified = d["verified"] as? Bool ?? false
+        b.spineTitle = str(d, "spineTitle"); b.spineAuthors = str(d, "spineAuthors")
         b.position = int(d, "position")
         b.boxX0 = dbl(d, "boxX0"); b.boxX1 = dbl(d, "boxX1"); b.boxY0 = dbl(d, "boxY0"); b.boxY1 = dbl(d, "boxY1")
         if let t = (d["dateAdded"] as? NSNumber)?.doubleValue, t > 0 { b.dateAdded = Date(timeIntervalSince1970: t / 1000) }

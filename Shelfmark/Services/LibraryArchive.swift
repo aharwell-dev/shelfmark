@@ -60,6 +60,8 @@ struct LibraryArchive: Codable {
         var boxX0, boxX1, boxY0, boxY1: Double
         var dateAdded: Date
         var photoOrder: Int?
+        var spineTitle: String?
+        var spineAuthors: String?
     }
 
     var bookCount: Int { bookcases.reduce(0) { $0 + $1.shelves.reduce(0) { $0 + $1.books.count } } }
@@ -107,7 +109,8 @@ struct LibraryArchive: Codable {
             authorHeading: b.authorHeading, callNumberSource: b.callNumberSource,
             catalogURL: b.catalogURL, verified: b.verified, position: b.position,
             boxX0: b.boxX0, boxX1: b.boxX1, boxY0: b.boxY0, boxY1: b.boxY1,
-            dateAdded: b.dateAdded, photoOrder: b.photo?.order)
+            dateAdded: b.dateAdded, photoOrder: b.photo?.order,
+            spineTitle: b.spineTitle, spineAuthors: b.spineAuthors)
     }
 
     func encoded() throws -> Data {
@@ -181,6 +184,7 @@ struct LibraryArchive: Codable {
                     b.subtitle = r.subtitle; b.edition = r.edition; b.publicationPlace = r.publicationPlace
                     b.authorHeading = r.authorHeading; b.callNumberSource = r.callNumberSource
                     b.catalogURL = r.catalogURL; b.verified = r.verified; b.dateAdded = r.dateAdded
+                    b.spineTitle = r.spineTitle ?? ""; b.spineAuthors = r.spineAuthors ?? ""
                     b.shelf = shelf
                     if let order = r.photoOrder { b.photo = photos[order] }
                     context.insert(b)
