@@ -100,12 +100,15 @@ export function titleScore(q, c) {
   return 0.75 * inter / a.size + 0.25 * inter / b.size;
 }
 
+/** An ISBN only counts when its book also matches the title given; a typed title beats a stale ISBN. */
+const isbnTrusted = (c, clues) => !clues.title || titleScore(clues.title, `${c.title} ${c.subtitle}`) >= 0.3;
+
 function score(c, clues) {
   let s = titleScore(clues.title, `${c.title} ${c.subtitle}`);
   const surname = (clues.authors?.[0] || "").split(" ").at(-1);
   if (surname && c.authors.join(" ").toLowerCase().includes(surname.toLowerCase())) s += 0.25;
   if (clues.publisher && titleScore(clues.publisher, c.publisher) > 0.5) s += 0.2;
-  if (clues.isbn && c.isbn === clues.isbn) s += 1;
+  if (clues.isbn && c.isbn === clues.isbn && isbnTrusted(c, clues)) s += 1;
   return s;
 }
 
@@ -123,8 +126,9 @@ async function getJSON(url) {
 }
 
 async function googleBooks(title, author, isbn) {
-  let q = isbn ? `isbn:${isbn}` : `intitle:${title}`;
-  if (!isbn && author) q += ` inauthor:${author.split(" ").at(-1)}`;
+  const byIsbn = isbn && !title;
+  let q = byIsbn ? `isbn:${isbn}` : `intitle:${title}`;
+  if (!byIsbn && author) q += ` inauthor:${author.split(" ").at(-1)}`;
   const json = await getJSON(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=10&printType=books`);
   return (json?.items || []).map(({ volumeInfo: v = {} }) => {
     const ids = v.industryIdentifiers || [];
@@ -223,7 +227,9 @@ async function lcSRU(query, clues) {
   const recs = parseMODS(t);
   if (!recs.length) return null;
   const best = recs.reduce((a, b) => (titleScore(clues.title, `${b.title} ${b.subtitle}`) > titleScore(clues.title, `${a.title} ${a.subtitle}`) ? b : a));
-  if (clues.title && !query.startsWith("bath.isbn") && titleScore(clues.title, `${best.title} ${best.subtitle}`) < 0.45) return null;
+  // Even a record found by ISBN must match a title the user gave.
+  const needed = query.startsWith("bath.isbn") ? 0.3 : 0.45;
+  if (clues.title && titleScore(clues.title, `${best.title} ${best.subtitle}`) < needed) return null;
   return best;
 }
 
@@ -261,7 +267,10 @@ export async function lookup(clues, { deep = true } = {}) {
 
   let cands = [...(await googleBooks(title, author, clues.isbn)), ...(await openLibrarySearch(title, author))];
   cands.sort((a, b) => score(b, clues) - score(a, clues));
-  cands = cands.filter((c) => score(c, clues) > 0.45 || (clues.isbn && c.isbn === clues.isbn));
+  cands = cands.filter((c) => score(c, clues) > 0.45 || (clues.isbn && c.isbn === clues.isbn && isbnTrusted(c, clues)));
+
+  // An ISBN that matched none of the books with this title is stale; don't let it steer later steps.
+  if (title && clues.isbn && !cands.some((c) => c.isbn === clues.isbn)) clues = { ...clues, isbn: "" };
 
   let record = cands[0] ? { ...cands[0], sources: [...cands[0].sources] } : emptyRecord();
   const isbns = [clues.isbn, ...cands.slice(0, 3).map((c) => c.isbn)].filter(Boolean);
@@ -281,7 +290,7 @@ export async function lookup(clues, { deep = true } = {}) {
   if (!record.lcCallNumber) for (const i of isbns.slice(0, 3)) {
     if (record.lcCallNumber) break;
     const ed = await openLibraryEdition(i);
-    if (ed) fillGaps(record, ed);
+    if (ed && (!title || titleScore(title, `${ed.title} ${ed.subtitle}`) >= 0.3)) fillGaps(record, ed);
   }
   if (!record.lcCallNumber && title) { const l = await locSearch(title, author); if (l) fillGaps(record, l); }
 

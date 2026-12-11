@@ -24,6 +24,7 @@ struct IdentifyBookView: View {
     @State private var working = false
     @State private var record: CatalogRecord?
     @State private var searched = false
+    @State private var loaded = false
 
     var body: some View {
         NavigationStack {
@@ -83,7 +84,11 @@ struct IdentifyBookView: View {
             .navigationTitle("Identify book")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-            .onAppear { title = initialTitle; authors = initialAuthors }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                title = initialTitle; authors = initialAuthors
+            }
             .onChange(of: coverItem) { _, item in
                 guard let item else { return }
                 Task {

@@ -951,8 +951,8 @@ function openIdentify(uid) {
     <form id="typed" style="margin-top:6px"><div class="label" style="margin-top:16px">Or type it in</div>
       <div class="two"><div><label class="f">Title</label><input class="field" name="title" value="${esc(b.title || "")}"></div>
       <div><label class="f">Author(s)</label><input class="field" name="authors" value="${esc(b.authorsText || "")}"></div>
-      <div><label class="f">Publisher</label><input class="field" name="publisher" value="${esc(b.publisher || "")}"></div>
-      <div><label class="f">ISBN</label><input class="field" name="isbn" value="${esc(b.isbn || "")}"></div></div>
+      <div><label class="f">Publisher (optional)</label><input class="field" name="publisher" placeholder="Helps find the right edition"></div>
+      <div><label class="f">ISBN (optional)</label><input class="field" name="isbn" placeholder="From the copyright page or back cover"></div></div>
       <div class="foot" style="justify-content:flex-start"><button class="btn ghost">Find catalog record</button></div></form>
     <div id="idstatus" class="muted" style="font-size:13px;margin-top:10px"></div><div id="idresult"></div>
     <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn" id="use" disabled>Use this record</button></div>`, (m, close) => {

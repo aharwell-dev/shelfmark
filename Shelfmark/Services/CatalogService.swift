@@ -103,7 +103,11 @@ struct CatalogService {
         async let ol = openLibrarySearch(title: title, author: author)
         var candidates = (await gb) + (await ol)
         candidates.sort { score($0, clues) > score($1, clues) }
-        candidates = candidates.filter { score($0, clues) > 0.45 || (!clues.isbn.isEmpty && $0.isbn == clues.isbn) }
+        candidates = candidates.filter { score($0, clues) > 0.45 || (!clues.isbn.isEmpty && $0.isbn == clues.isbn && isbnTrusted($0, clues)) }
+
+        // An ISBN that matched none of the books with this title is stale; don't let it steer later steps.
+        var clues = clues
+        if !title.isEmpty, !clues.isbn.isEmpty, !candidates.contains(where: { $0.isbn == clues.isbn }) { clues.isbn = "" }
 
         var record = candidates.first ?? CatalogRecord()
         let isbns = ([clues.isbn] + candidates.prefix(3).map(\.isbn)).filter { !$0.isEmpty }
@@ -127,7 +131,9 @@ struct CatalogService {
         // 3. Open Library edition records and loc.gov search.
         if record.lcCallNumber.isEmpty {
             for isbn in isbns.prefix(3) where record.lcCallNumber.isEmpty {
-                if let ed = await openLibraryEdition(isbn: isbn) { record.fillGaps(from: ed) }
+                if let ed = await openLibraryEdition(isbn: isbn), title.isEmpty || TextMatch.score(title, ed.title + " " + ed.subtitle) >= 0.3 {
+                    record.fillGaps(from: ed)
+                }
             }
         }
         if record.lcCallNumber.isEmpty, !title.isEmpty, let loc = await locSearch(title: title, author: author) {
@@ -159,15 +165,21 @@ struct CatalogService {
             if c.authors.joined(separator: " ").localizedCaseInsensitiveContains(surname) { s += 0.25 }
         }
         if !clues.publisher.isEmpty, TextMatch.score(clues.publisher, c.publisher) > 0.5 { s += 0.2 }
-        if !clues.isbn.isEmpty, c.isbn == clues.isbn { s += 1 }
+        if !clues.isbn.isEmpty, c.isbn == clues.isbn, isbnTrusted(c, clues) { s += 1 }
         return s
+    }
+
+    /// An ISBN only counts when the book it belongs to also matches the title given. A title the
+    /// user typed always wins over an ISBN left over from an earlier, wrong identification.
+    private func isbnTrusted(_ c: CatalogRecord, _ clues: BookClues) -> Bool {
+        clues.title.isEmpty || TextMatch.score(clues.title, c.title + " " + c.subtitle) >= 0.3
     }
 
     // MARK: Google Books
 
     private func googleBooks(title: String, author: String, isbn: String) async -> [CatalogRecord] {
         var q: String
-        if !isbn.isEmpty { q = "isbn:\(isbn)" }
+        if !isbn.isEmpty && title.isEmpty { q = "isbn:\(isbn)" }
         else {
             q = "intitle:\(title)"
             if let surname = author.split(separator: " ").last { q += " inauthor:\(surname)" }
@@ -261,7 +273,9 @@ struct CatalogService {
         let records = MODSParser.parse(data)
         let best = records.max { TextMatch.score(clues.title, $0.title + " " + $0.subtitle) < TextMatch.score(clues.title, $1.title + " " + $1.subtitle) }
         guard var r = best else { return nil }
-        if !clues.title.isEmpty, TextMatch.score(clues.title, r.title + " " + r.subtitle) < 0.45, !query.hasPrefix("bath.isbn") { return nil }
+        // Even a record found by ISBN must match a title the user gave.
+        let needed = query.hasPrefix("bath.isbn") ? 0.3 : 0.45
+        if !clues.title.isEmpty, TextMatch.score(clues.title, r.title + " " + r.subtitle) < needed { return nil }
         r.sources = ["Library of Congress"]
         if !r.lcCallNumber.isEmpty { r.callNumberSource = "Library of Congress" }
         if !r.lccn.isEmpty { r.catalogURL = "https://lccn.loc.gov/\(r.lccn)" }
