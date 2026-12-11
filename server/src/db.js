@@ -41,6 +41,17 @@ export function createLibrary(name) {
   return { id, token: issueToken(id, "device", "iPhone") };
 }
 
+export function renameLibrary(libraryId, name) {
+  db.prepare("UPDATE libraries SET name = ? WHERE id = ?").run(String(name || "My library").slice(0, 120), libraryId);
+}
+
+/** Removes a library and everything in it: records, tokens, login codes and photos. */
+export function deleteLibrary(libraryId) {
+  for (const table of ["records", "tokens", "login_codes"]) db.prepare(`DELETE FROM ${table} WHERE library_id = ?`).run(libraryId);
+  db.prepare("DELETE FROM libraries WHERE id = ?").run(libraryId);
+  fs.rmSync(path.join(DATA_DIR, "photos", libraryId), { recursive: true, force: true });
+}
+
 export function issueToken(libraryId, kind, label = "") {
   const token = randomToken();
   db.prepare("INSERT INTO tokens (token_hash, library_id, kind, label, created_at) VALUES (?, ?, ?, ?, ?)")

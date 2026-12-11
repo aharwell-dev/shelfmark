@@ -8,14 +8,18 @@ import { normalizeCallNumber, buildRecord, marcText, normalizeAddedEntries, adde
    ============================================================ */
 const KINDS = ["room", "cluster", "bookcase", "shelf", "photo", "book"];
 const emptyRecords = () => ({ room: {}, cluster: {}, bookcase: {}, shelf: {}, photo: {}, book: {} });
-const LS = { token: "sm.token", cache: "sm.cache", pending: "sm.pending", lib: "sm.library" };
+// The current library's token and name; every library this browser is signed in to (accounts);
+// and, per library, a cached copy of its records and the edits still waiting to be sent.
+const LS = { token: "sm.token", cache: "sm.cache", pending: "sm.pending", lib: "sm.library", accounts: "sm.accounts" };
+const keyFor = (base, libraryId) => `${base}.${libraryId}`;
+const readJSONKey = (k, fallback) => { try { return JSON.parse(localStorage.getItem(k) || "null") ?? fallback; } catch { return fallback; } };
 
 const state = {
   token: localStorage.getItem(LS.token) || "",
-  library: JSON.parse(localStorage.getItem(LS.lib) || "null"),
+  library: readJSONKey(LS.lib, null),
   cursor: 0,
   records: emptyRecords(),
-  pending: JSON.parse(localStorage.getItem(LS.pending) || "[]"),
+  pending: [],
   health: { claude: false },
   lastSync: null, syncing: false, syncError: null,
   catalog: { q: "", mode: "keyword", sort: "call", layout: "list", limit: 200, ask: null, asking: false },
@@ -23,22 +27,49 @@ const state = {
   review: { index: null, shelf: null },
 };
 
-(function loadCache() {
-  try {
-    const c = JSON.parse(localStorage.getItem(LS.cache) || "null");
-    if (c && c.library === state.library?.libraryId) { state.cursor = c.cursor || 0; state.records = { ...emptyRecords(), ...c.records }; }
-  } catch {}
-})();
+/** Libraries this browser is signed in to: [{ token, libraryId, name }]. */
+function accounts() {
+  const list = readJSONKey(LS.accounts, []);
+  if (!list.length && state.token && state.library) {
+    // Signed in before libraries could be switched: that sign-in becomes the first account.
+    const seeded = [{ token: state.token, libraryId: state.library.libraryId, name: state.library.name }];
+    localStorage.setItem(LS.accounts, JSON.stringify(seeded));
+    return seeded;
+  }
+  return list;
+}
+const saveAccounts = (list) => localStorage.setItem(LS.accounts, JSON.stringify(list));
+
+/** Loads the current library's cached records and waiting edits. */
+function loadLibraryData() {
+  state.records = emptyRecords(); state.cursor = 0; state.pending = [];
+  const id = state.library?.libraryId;
+  if (!id) return;
+  // Move data saved before caches were kept per library.
+  for (const base of [LS.cache, LS.pending]) {
+    const old = localStorage.getItem(base);
+    if (old === null) continue;
+    if (base === LS.pending || readJSONKey(base, {})?.library === id) localStorage.setItem(keyFor(base, id), old);
+    localStorage.removeItem(base);
+  }
+  const c = readJSONKey(keyFor(LS.cache, id), null);
+  if (c) { state.cursor = c.cursor || 0; state.records = { ...emptyRecords(), ...c.records }; }
+  state.pending = readJSONKey(keyFor(LS.pending, id), []);
+}
+loadLibraryData();
 
 let saveTimer;
-function persist() {
+function persist(now = false) {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
+  const id = state.library?.libraryId;
+  if (!id) return;
+  const write = () => {
     try {
-      localStorage.setItem(LS.cache, JSON.stringify({ library: state.library?.libraryId, cursor: state.cursor, records: state.records }));
+      localStorage.setItem(keyFor(LS.cache, id), JSON.stringify({ library: id, cursor: state.cursor, records: state.records }));
     } catch { /* storage full: the server remains the source of truth */ }
-    localStorage.setItem(LS.pending, JSON.stringify(state.pending));
-  }, 300);
+    localStorage.setItem(keyFor(LS.pending, id), JSON.stringify(state.pending));
+  };
+  if (now) write(); else saveTimer = setTimeout(write, 300);
 }
 
 async function api(path, { method = "GET", body, raw } = {}) {
@@ -55,14 +86,16 @@ async function api(path, { method = "GET", body, raw } = {}) {
 /* ============================================================
    Sync: push pending edits, pull everything newer than the cursor
    ============================================================ */
-let syncTimer, syncQueued = false;
+let syncTimer, syncQueued = false, syncGeneration = 0;
 async function sync() {
   if (!state.token) return;
   if (state.syncing) { syncQueued = true; return; }
   state.syncing = true; renderSyncBox();
   const sending = state.pending.slice();
+  const generation = syncGeneration;
   try {
     const r = await api("/api/sync", { method: "POST", body: { since: state.cursor, changes: sending } });
+    if (generation !== syncGeneration) return; // switched libraries while this was in flight
     // Drop what we sent (anything edited again meanwhile stays queued).
     state.pending = state.pending.filter((p) => !sending.some((s) => s.kind === p.kind && s.uid === p.uid && s.updatedAt === p.updatedAt));
     let touched = r.changes.length > 0;
@@ -77,10 +110,12 @@ async function sync() {
     persist();
     if (touched) render();
   } catch (e) {
-    state.syncError = e.message;
+    if (generation === syncGeneration) state.syncError = e.message;
   } finally {
-    state.syncing = false; renderSyncBox();
-    if (syncQueued) { syncQueued = false; sync(); }
+    if (generation === syncGeneration) {
+      state.syncing = false; renderSyncBox();
+      if (syncQueued) { syncQueued = false; sync(); }
+    }
   }
 }
 const scheduleSync = (ms = 500) => { clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms); };
@@ -356,11 +391,61 @@ function renderSide(name) {
   const items = [["catalog", "Catalog"], ["finder", "Finder"], ["subjects", "Subjects"], ["review", "Review"], ["settings", "Settings"]];
   $(".side").innerHTML = `
     <div class="brand">Shelf<span>mark</span></div>
+    ${librarySwitcher()}
     ${items.map(([k, l]) => `<a class="nav ${top === k ? "on" : ""}" href="#/${k}">${icon[k]}<span>${l}</span></a>`).join("")}
     <div class="grow"></div>
     <div class="syncbox" id="syncbox"></div>`;
   renderSyncBox();
 }
+function librarySwitcher() {
+  const list = accounts();
+  const current = state.library?.libraryId;
+  return `<label class="libswitch"><span class="label">Library</span>
+    <select id="libsel" aria-label="Library">
+      ${list.map((a) => `<option value="${esc(a.libraryId)}" ${a.libraryId === current ? "selected" : ""}>${esc(a.name || "Library")}</option>`).join("")}
+      <option value="__add">Add a library…</option>
+    </select></label>`;
+}
+document.addEventListener("change", (e) => {
+  if (e.target.id !== "libsel") return;
+  const v = e.target.value;
+  if (v === "__add") { e.target.value = state.library?.libraryId || ""; go("login"); }
+  else switchLibrary(v);
+});
+
+/** Makes another signed-in library the current one. */
+function activate(account) {
+  persist(true);
+  syncGeneration++; state.syncing = false; syncQueued = false;
+  state.token = account.token;
+  state.library = { libraryId: account.libraryId, name: account.name };
+  localStorage.setItem(LS.token, account.token); localStorage.setItem(LS.lib, JSON.stringify(state.library));
+  loadLibraryData();
+  state.lastSync = null; state.syncError = null;
+  state.catalog = { ...state.catalog, q: "", ask: null, asking: false, limit: 200 };
+  state.review = { index: null, shelf: null };
+}
+function switchLibrary(libraryId) {
+  if (libraryId === state.library?.libraryId) return;
+  const account = accounts().find((a) => a.libraryId === libraryId);
+  if (!account) return;
+  activate(account);
+  history.replaceState(null, "", "#/catalog");
+  render(); sync(); refreshLibraryName();
+  toast(`Switched to ${account.name || "library"}`);
+}
+/** Picks up a rename made on the iPhone. */
+async function refreshLibraryName() {
+  try {
+    const me = await api("/api/me");
+    if (!me?.libraryId || me.libraryId !== state.library?.libraryId || me.name === state.library.name) return;
+    state.library.name = me.name;
+    localStorage.setItem(LS.lib, JSON.stringify(state.library));
+    saveAccounts(accounts().map((a) => (a.libraryId === me.libraryId ? { ...a, name: me.name } : a)));
+    renderSide(route().name);
+  } catch {}
+}
+
 function renderSyncBox() {
   const el = $("#syncbox"); if (!el) return;
   const n = books().length;
@@ -378,11 +463,12 @@ function renderSignIn(code = "") {
   $("#app").innerHTML = `<div class="signin"><div class="box">
     <div class="minis">${palette.map((c, i) => `<div class="sw" style="width:${20 + (i % 3) * 6}px;height:${80 + (i * 37) % 40}px;background:${c}"></div>`).join("")}</div>
     <h1>Shelf<span>mark</span></h1>
-    <p class="muted" style="margin-top:6px">Your shelves, indexed, on the web.</p>
+    <p class="muted" style="margin-top:6px">${state.token ? "Add another of your libraries to this browser." : "Your shelves, indexed, on the web."}</p>
     <form id="signin"><input class="codein" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000-000" value="${esc(code)}">
     <button class="btn" style="width:100%">Sign in</button></form>
     <p id="signin-msg" class="muted" style="margin-top:12px;min-height:20px"></p>
-    <div class="steps">To get a code: open <b>Shelfmark</b> on your iPhone, go to <b>Settings › Web companion</b> and tap <b>Sign in a browser</b>. Codes last ten minutes. You can also send yourself the sign-in link from the same screen.</div>
+    <div class="steps">To get a code: open <b>Shelfmark</b> on your iPhone${state.token ? ", switch to the library you want to add," : ""} go to <b>Settings › Web companion</b> and tap <b>Sign in a browser</b>. Codes last ten minutes. You can also send yourself the sign-in link from the same screen.</div>
+    ${state.token ? `<p style="margin-top:14px"><a class="signal" href="#/catalog">Cancel</a></p>` : ""}
   </div></div>`;
   const submit = async (e) => {
     e?.preventDefault();
@@ -392,9 +478,10 @@ function renderSignIn(code = "") {
       const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: v }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      state.token = data.token; state.library = { libraryId: data.libraryId, name: data.name };
-      localStorage.setItem(LS.token, data.token); localStorage.setItem(LS.lib, JSON.stringify(state.library));
-      state.records = emptyRecords(); state.cursor = 0; state.pending = [];
+      const account = { token: data.token, libraryId: data.libraryId, name: data.name };
+      // Signing in again to a library already here replaces its old sign-in.
+      saveAccounts([...accounts().filter((a) => a.libraryId !== account.libraryId), account]);
+      activate(account);
       history.replaceState(null, "", "#/catalog");
       await sync(); render();
     } catch (err) { $("#signin-msg").textContent = err.message; }
@@ -407,10 +494,26 @@ function renderSignIn(code = "") {
   if (code.replace(/\D/g, "").length === 6) { $("#code").value = `${code.slice(0, 3)}-${code.slice(3, 6)}`; submit(); }
 }
 
+/** Signs this browser out of the current library; another signed-in library, if any, takes its place. */
 function signOut(callServer = true) {
+  const id = state.library?.libraryId;
   if (callServer) api("/api/logout", { method: "POST" }).catch(() => {});
+  clearTimeout(saveTimer);
+  const forget = () => { if (id) { localStorage.removeItem(keyFor(LS.cache, id)); localStorage.removeItem(keyFor(LS.pending, id)); } };
+  const rest = accounts().filter((a) => a.libraryId !== id);
+  saveAccounts(rest);
+  if (rest.length) {
+    state.library = null; // so switching doesn't save this library's data again
+    activate(rest[0]);
+    forget();
+    history.replaceState(null, "", "#/catalog");
+    render(); sync(); refreshLibraryName();
+    return;
+  }
+  forget();
+  syncGeneration++; state.syncing = false;
   state.token = ""; state.library = null; state.records = emptyRecords(); state.cursor = 0; state.pending = [];
-  Object.values(LS).forEach((k) => localStorage.removeItem(k));
+  [LS.token, LS.lib, LS.cache, LS.pending, LS.accounts].forEach((k) => localStorage.removeItem(k));
   location.hash = "#/catalog"; render();
 }
 
@@ -1026,7 +1129,12 @@ function viewSettings(main) {
       <div class="card"><div class="label" style="margin-bottom:10px">How sync works</div>
         <p class="muted" style="font-size:14px;line-height:1.55">This browser is connected to the library on your iPhone through your Shelfmark server. Scans saved on the iPhone appear here in seconds; confirmations and corrections made here appear on the iPhone the next time it syncs (when the app opens, and every minute while it's in use). If both change the same book, the most recent edit wins.</p>
         <p class="muted" style="font-size:14px;line-height:1.55;margin-top:10px">To connect another browser, open Shelfmark on the iPhone, go to Settings › Web companion, and tap Sign in a browser.</p>
-        <button class="btn danger" style="margin-top:16px" data-act="signout">Sign out of this browser</button></div>
+        <button class="btn danger" style="margin-top:16px" data-act="signout">Sign out of ${esc(state.library?.name || "this library")} on this browser</button></div>
+      <div class="card"><div class="label" style="margin-bottom:10px">Libraries on this browser</div>
+        ${accounts().map((a) => `<div class="librow"><span>${esc(a.name || "Library")}</span>${a.libraryId === state.library?.libraryId
+          ? `<span class="muted">Current</span>` : `<button class="btn ghost small" data-act="switch-library" data-library="${esc(a.libraryId)}">Switch</button>`}</div>`).join("")}
+        <p class="muted" style="font-size:14px;line-height:1.55;margin-top:12px">Each library on your iPhone is separate. To add one here, switch to it on the iPhone, tap Sign in a browser under Settings › Web companion, and enter the code.</p>
+        <button class="btn ghost" style="margin-top:12px" data-act="add-library">Add a library</button></div>
     </div></div>`;
 }
 
@@ -1359,6 +1467,8 @@ document.addEventListener("click", (e) => {
     case "review-restart": state.review.index = 0; return render();
     case "sync-now": return sync().then(() => toast("Synced"));
     case "signout": return signOut();
+    case "switch-library": return switchLibrary(t.dataset.library);
+    case "add-library": return go("login");
     case "export": {
       const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), library: state.library?.name, records: state.records }, null, 2)], { type: "application/json" });
       const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `Shelfmark catalog ${new Date().toISOString().slice(0, 10)}.json` });
@@ -1372,4 +1482,4 @@ document.addEventListener("click", (e) => {
    ============================================================ */
 fetch("/api/health").then((r) => r.json()).then((h) => { state.health = h; if (state.token) render(); }).catch(() => {});
 render();
-if (state.token) sync();
+if (state.token) { sync(); refreshLibraryName(); }

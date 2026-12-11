@@ -82,6 +82,22 @@ const routes = [
 
   ["GET", /^\/api\/me$/, async (req) => { const a = auth(req); return { libraryId: a.libraryId, name: a.name, kind: a.kind }; }],
 
+  // The iPhone renames its library, or deletes it (with everything in it) from the server.
+  ["PATCH", /^\/api\/me$/, async (req) => {
+    const a = auth(req);
+    if (a.kind !== "device") throw Object.assign(new Error("Rename the library on your iPhone."), { status: 403 });
+    const { name } = await readJSON(req);
+    store.renameLibrary(a.libraryId, name);
+    return { libraryId: a.libraryId, name: String(name || "My library").slice(0, 120) };
+  }],
+
+  ["DELETE", /^\/api\/me$/, async (req) => {
+    const a = auth(req);
+    if (a.kind !== "device") throw Object.assign(new Error("Delete the library on your iPhone."), { status: 403 });
+    store.deleteLibrary(a.libraryId);
+    return { ok: true };
+  }],
+
   // A signed-in device asks for a short code to sign a browser in.
   ["POST", /^\/api\/login-codes$/, async (req) => {
     const a = auth(req);

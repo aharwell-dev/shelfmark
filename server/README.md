@@ -57,6 +57,8 @@ Back up the data volume like any other important files. It holds every library's
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/libraries` | Create a library: `{name, signupCode?}` returns `{libraryId, token}` |
+| GET | `/api/me` | The library a token belongs to: `{libraryId, name, kind}` |
+| PATCH/DELETE | `/api/me` | Rename the library (`{name}`) or delete it with all its records and photos (device token only) |
 | POST | `/api/login-codes` | Get a browser sign-in code (device token required) |
 | POST | `/api/login` | Exchange a code for a browser token: `{code}` |
 | POST | `/api/sync` | `{since, changes:[{kind, uid, updatedAt, data or deleted}]}` returns `{cursor, changes}` |
