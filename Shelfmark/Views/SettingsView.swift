@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @Environment(\.modelContext) private var context
     @Environment(Router.self) private var router
+    @Environment(LibraryManager.self) private var libraries
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
     @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @Query private var books: [Book]
@@ -32,6 +33,14 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink {
+                        LibrariesView()
+                    } label: {
+                        LabeledContent("Libraries", value: libraries.current.name)
+                    }
+                }
+
                 Section {
                     NavigationLink {
                         RoomsView()
@@ -96,7 +105,7 @@ struct SettingsView: View {
                         Label(recoloring ? "Measuring colors…" : "Remeasure spine colors from photos", systemImage: "paintpalette")
                     }
                     .disabled(recoloring)
-                    Button { exportURL = CatalogExport.csv(books) } label: {
+                    Button { exportURL = CatalogExport.csv(books, libraryName: libraries.current.name) } label: {
                         Label("Export catalog as spreadsheet (CSV)", systemImage: "tablecells")
                     }
                     if let exportURL {
@@ -151,7 +160,7 @@ struct SettingsView: View {
                             Label(backingUp ? "Backing up…" : "Back up now", systemImage: "icloud.and.arrow.up")
                         }
                         .disabled(backingUp)
-                        if let last = BackupManager.lastBackup {
+                        if let last = BackupManager.lastBackup(for: libraries.currentID) {
                             LabeledContent("Last backup", value: last.formatted(date: .abbreviated, time: .shortened))
                         }
                         Button("Choose a different folder") { pickingFolder = true; showImporter = true }
@@ -164,7 +173,7 @@ struct SettingsView: View {
                 } header: {
                     Text("iCloud backup")
                 } footer: {
-                    Text("Pick or create a folder in iCloud Drive (for example iCloud Drive › Shelfmark). Backups are saved there and sync to your other devices; the ten most recent are kept. To restore, use Import a library file and choose a backup.")
+                    Text("Pick or create a folder in iCloud Drive (for example iCloud Drive › Shelfmark). Backups are saved there and sync to your other devices; each library is backed up separately and its ten most recent backups are kept. To restore, use Import a library file and choose a backup.")
                 }
 
                 WebCompanionSection()
@@ -180,7 +189,7 @@ struct SettingsView: View {
             .background(Theme.ground)
             .navigationTitle("Settings")
             .fileExporter(isPresented: $showExporter, document: exportDoc, contentType: .json,
-                          defaultFilename: "Shelfmark Library \(Date().formatted(.iso8601.year().month().day()))") { result in
+                          defaultFilename: "Shelfmark Library (\(BackupManager.fileSafe(libraries.current.name))) \(Date().formatted(.iso8601.year().month().day()))") { result in
                 if case .failure(let e) = result { message = "Export failed: \(e.localizedDescription)" }
             }
             // One importer serves both jobs (SwiftUI honors only one fileImporter per view).
@@ -383,7 +392,7 @@ struct BookcaseEditor: View {
 }
 
 enum CatalogExport {
-    static func csv(_ books: [Book]) -> URL? {
+    static func csv(_ books: [Book], libraryName: String = "") -> URL? {
         let header = ["Address", "Title", "Subtitle", "Authors", "Main Entry", "Edition", "Place", "Publisher", "Year",
                       "LC Call Number", "LC Class", "Call Number Source", "ISBN", "LCCN", "Subjects",
                       "Bookcase", "Room", "Shelf", "Position", "Catalog Status", "Confirmed", "Notes",
@@ -403,7 +412,8 @@ enum CatalogExport {
                     b.recordSource, b.oclcNumber, local, b.callNumberBasis, noLC]
             lines.append(row.map(esc).joined(separator: ","))
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Shelfmark-catalog.csv")
+        let fileName = libraryName.isEmpty ? "Shelfmark-catalog.csv" : "Shelfmark catalog (\(BackupManager.fileSafe(libraryName))).csv"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         do { try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8); return url }
         catch { return nil }
     }
@@ -412,6 +422,7 @@ enum CatalogExport {
 /// Pairs this iPhone with a Shelfmark server so the catalog can be searched and edited on the web.
 struct WebCompanionSection: View {
     @Environment(\.modelContext) private var context
+    @Environment(LibraryManager.self) private var libraries
     @State private var sync = SyncManager.shared
     @State private var server = SyncManager.shared.serverURL
     @State private var signupCode = ""
@@ -481,6 +492,13 @@ struct WebCompanionSection: View {
             Text(sync.isConnected
                  ? "Your catalog syncs with the server automatically: when the app opens, after every change, and every minute while it's in use. Confirmations and corrections made on the web appear here on the next sync."
                  : "Connect to a Shelfmark server to search, confirm and correct your catalog in a web browser. See the server's README for how to run one.")
+        }
+        .onAppear {
+            // A library not yet connected is offered the server another library uses, and its own name.
+            if server.isEmpty {
+                server = SyncManager.suggestedServer(for: libraries.currentID, among: libraries.libraries.map(\.id))
+            }
+            if name.isEmpty { name = libraries.current.name }
         }
         .confirmationDialog("Disconnect from the web companion?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { sync.disconnect(); signIn = nil }

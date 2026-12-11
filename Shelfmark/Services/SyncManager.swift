@@ -19,43 +19,126 @@ final class SyncManager {
     private(set) var lastSync: Date?
     private(set) var lastError: String?
 
+    /// The library whose connection this manager works with: always the current library.
+    /// Every stored setting is kept per library; the first library keeps the original keys.
+    private(set) var libraryID: String
+    /// Bumped when the stored connection changes, so views showing it refresh.
+    private var revision = 0
+    /// Bumped on every switch of library. Work begun for an earlier library stops at its next step.
+    private var generation = 0
+
+    // MARK: Stored settings, per library
+
+    private static func key(_ base: String, _ id: String) -> String {
+        id == LibraryInfo.defaultID ? base : "\(base).\(id)"
+    }
+
+    static func serverURL(libraryID id: String) -> String {
+        UserDefaults.standard.string(forKey: key("syncServerURL", id)) ?? ""
+    }
+    static func libraryName(libraryID id: String) -> String {
+        UserDefaults.standard.string(forKey: key("syncLibraryName", id)) ?? ""
+    }
+    private static func token(libraryID id: String) -> String {
+        KeychainStore.get(key("sync-token", id)) ?? ""
+    }
+    static func isConnected(libraryID id: String) -> Bool {
+        !token(libraryID: id).isEmpty && !serverURL(libraryID: id).isEmpty
+    }
+
+    /// The server to offer when connecting a library: its own earlier server, or else the server
+    /// another library on this iPhone is connected to.
+    static func suggestedServer(for id: String, among ids: [String]) -> String {
+        let own = serverURL(libraryID: id)
+        if !own.isEmpty { return own }
+        return ids.first { $0 != id && isConnected(libraryID: $0) }.map { serverURL(libraryID: $0) } ?? ""
+    }
+
     var serverURL: String {
-        get { UserDefaults.standard.string(forKey: "syncServerURL") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "syncServerURL") }
+        get { _ = revision; return Self.serverURL(libraryID: libraryID) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.key("syncServerURL", libraryID)); revision += 1 }
     }
     var libraryName: String {
-        get { UserDefaults.standard.string(forKey: "syncLibraryName") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "syncLibraryName") }
+        get { _ = revision; return Self.libraryName(libraryID: libraryID) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.key("syncLibraryName", libraryID)); revision += 1 }
     }
     private var token: String {
-        get { KeychainStore.get("sync-token") ?? "" }
-        set { KeychainStore.set(newValue, for: "sync-token") }
+        get { Self.token(libraryID: libraryID) }
+        set { KeychainStore.set(newValue, for: Self.key("sync-token", libraryID)); revision += 1 }
     }
     private var cursor: Int {
-        get { UserDefaults.standard.integer(forKey: "syncCursor") }
-        set { UserDefaults.standard.set(newValue, forKey: "syncCursor") }
+        get { UserDefaults.standard.integer(forKey: Self.key("syncCursor", libraryID)) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.key("syncCursor", libraryID)) }
     }
-    var isConnected: Bool { !token.isEmpty && !serverURL.isEmpty }
+    var isConnected: Bool { _ = revision; return !token.isEmpty && !serverURL.isEmpty }
 
     // Fingerprints of what the server holds, and which photos it has.
     private struct State: Codable { var hashes: [String: String] = [:]; var uploadedPhotos: Set<String> = [] }
     private var state = State()
-    private let stateURL: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    private static func stateURL(libraryID id: String) -> URL {
+        let dir = id == LibraryInfo.defaultID ? LibraryStorage.applicationSupport : LibraryStorage.folder(for: id)
         return dir.appendingPathComponent("sync-state.json")
-    }()
+    }
+
+    private static func loadState(libraryID id: String) -> State {
+        guard let data = try? Data(contentsOf: stateURL(libraryID: id)),
+              let s = try? JSONDecoder().decode(State.self, from: data) else { return State() }
+        return s
+    }
+
+    private static func writeState(_ state: State, libraryID id: String) {
+        let url = stateURL(libraryID: id)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(state) { try? data.write(to: url, options: .atomic) }
+    }
 
     private var autoTask: Task<Void, Never>?
     private var saveObserver: NSObjectProtocol?
     private var pendingKick: Task<Void, Never>?
 
     private init() {
-        if let data = try? Data(contentsOf: stateURL), let s = try? JSONDecoder().decode(State.self, from: data) { state = s }
+        let id = UserDefaults.standard.string(forKey: LibraryStorage.currentKey) ?? LibraryInfo.defaultID
+        libraryID = id
+        state = Self.loadState(libraryID: id)
     }
 
     private func saveState() {
-        if let data = try? JSONEncoder().encode(state) { try? data.write(to: stateURL, options: .atomic) }
+        Self.writeState(state, libraryID: libraryID)
+    }
+
+    /// Points the manager at another library: stops syncing the one before and loads the new
+    /// one's bookkeeping. Syncing for it starts when its interface calls `startAutoSync`.
+    func activate(libraryID id: String) {
+        guard id != libraryID else { return }
+        stopAutoSync()
+        generation += 1
+        libraryID = id
+        state = Self.loadState(libraryID: id)
+        isSyncing = false
+        applyingRemote = false
+        lastSync = nil
+        lastError = nil
+        revision += 1
+    }
+
+    /// Removes everything stored about a deleted library's connection.
+    static func forget(libraryID id: String) {
+        for base in ["syncServerURL", "syncLibraryName", "syncCursor"] {
+            UserDefaults.standard.removeObject(forKey: key(base, id))
+        }
+        KeychainStore.set("", for: key("sync-token", id))
+        try? FileManager.default.removeItem(at: stateURL(libraryID: id))
+    }
+
+    /// True if the context belongs to the library that's open now. Work handed a context from a
+    /// library that has since been switched away from is dropped.
+    private func isCurrent(_ context: ModelContext) -> Bool {
+        LibraryManager.shared.isCurrent(context)
+    }
+
+    private func checkCurrent(_ gen: Int) throws {
+        if gen != generation { throw CancellationError() }
     }
 
     // MARK: Connecting
@@ -64,27 +147,30 @@ final class SyncManager {
 
     /// Creates a library on the server for this iPhone and uploads the whole catalog.
     func connect(server: String, signupCode: String, name: String, context: ModelContext) async throws {
+        let lib = libraryID
+        let gen = generation
         let base = Self.normalize(server)
         guard URL(string: base) != nil else { throw ServerError(message: "That server address isn't valid.") }
-        var body: [String: Any] = ["name": name.isEmpty ? "My library" : name]
+        let libName = name.isEmpty ? "My library" : name
+        var body: [String: Any] = ["name": libName]
         if !signupCode.isEmpty { body["signupCode"] = signupCode }
-        let res = try await request(base: base, path: "/api/libraries", method: "POST", json: body, auth: false)
+        let res = try await request(Connection(base: base, token: ""), path: "/api/libraries", method: "POST", json: body, auth: false)
         guard let newToken = res["token"] as? String else { throw ServerError(message: "The server didn't return a token.") }
-        serverURL = base
-        libraryName = name.isEmpty ? "My library" : name
-        token = newToken
-        cursor = 0
+        // Saved for the library that asked, even if another has been opened meanwhile.
+        UserDefaults.standard.set(base, forKey: Self.key("syncServerURL", lib))
+        UserDefaults.standard.set(libName, forKey: Self.key("syncLibraryName", lib))
+        KeychainStore.set(newToken, for: Self.key("sync-token", lib))
+        UserDefaults.standard.set(0, forKey: Self.key("syncCursor", lib))
+        Self.writeState(State(), libraryID: lib)
+        guard gen == generation else { return }
         state = State()
-        saveState()
+        revision += 1
         await sync(context: context)
         startAutoSync(context: context)
     }
 
     func disconnect() {
-        autoTask?.cancel()
-        autoTask = nil
-        if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
-        saveObserver = nil
+        stopAutoSync()
         token = ""
         cursor = 0
         state = State()
@@ -93,9 +179,26 @@ final class SyncManager {
         lastError = nil
     }
 
+    /// Renames the library on the server (the name shown in the web companion).
+    func renameOnServer(libraryID id: String, name: String) async throws {
+        let conn = Connection(base: Self.serverURL(libraryID: id), token: Self.token(libraryID: id))
+        guard !conn.base.isEmpty, !conn.token.isEmpty else { return }
+        _ = try await request(conn, path: "/api/me", method: "PATCH", json: ["name": name])
+        UserDefaults.standard.set(name, forKey: Self.key("syncLibraryName", id))
+        revision += 1
+    }
+
+    /// Deletes the library and all its data from the server.
+    func deleteFromServer(libraryID id: String) async throws {
+        let conn = Connection(base: Self.serverURL(libraryID: id), token: Self.token(libraryID: id))
+        guard !conn.base.isEmpty, !conn.token.isEmpty else { return }
+        if id == libraryID { stopAutoSync() }
+        _ = try await request(conn, path: "/api/me", method: "DELETE")
+    }
+
     /// A six-digit code (valid ten minutes) and link that sign a browser in to this library.
     func browserSignIn() async throws -> (code: String, url: URL?, expires: Date) {
-        let res = try await request(path: "/api/login-codes", method: "POST", json: [:])
+        let res = try await request(connection, path: "/api/login-codes", method: "POST", json: [:])
         let code = res["code"] as? String ?? ""
         let url = (res["url"] as? String).flatMap(URL.init(string:))
         let expires = Date(timeIntervalSince1970: ((res["expiresAt"] as? NSNumber)?.doubleValue ?? 0) / 1000)
@@ -119,27 +222,45 @@ final class SyncManager {
     // MARK: Automatic sync
 
     /// Syncs now, then every minute while the app is open, and shortly after any local save.
+    /// Safe to call again (for example with the context of a library just switched to): any
+    /// earlier automatic sync is stopped first.
     func startAutoSync(context: ModelContext) {
-        guard isConnected, autoTask == nil || autoTask?.isCancelled == true else { return }
+        stopAutoSync()
+        guard isConnected, isCurrent(context) else { return }
+        let gen = generation
         autoTask = Task { [weak self] in
             while !Task.isCancelled {
+                guard self?.generation == gen else { return }
                 await self?.sync(context: context)
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }
-        if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
         saveObserver = NotificationCenter.default.addObserver(forName: ModelContext.didSave, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.kick(context: context) }
+            Task { @MainActor in
+                guard self?.generation == gen else { return }
+                self?.kick(context: context)
+            }
         }
+    }
+
+    /// Stops the timer, the save observer and any pending debounced sync.
+    func stopAutoSync() {
+        autoTask?.cancel()
+        autoTask = nil
+        pendingKick?.cancel()
+        pendingKick = nil
+        if let saveObserver { NotificationCenter.default.removeObserver(saveObserver) }
+        saveObserver = nil
     }
 
     /// Debounced sync after local edits.
     func kick(context: ModelContext, delay: Double = 3) {
-        guard isConnected, !applyingRemote else { return }
+        guard isConnected, !applyingRemote, isCurrent(context) else { return }
+        let gen = generation
         pendingKick?.cancel()
         pendingKick = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self?.generation == gen else { return }
             await self?.sync(context: context)
         }
     }
@@ -149,9 +270,11 @@ final class SyncManager {
     // MARK: Sync
 
     func sync(context: ModelContext) async {
-        guard isConnected, !isSyncing else { return }
+        guard isConnected, !isSyncing, isCurrent(context) else { return }
+        let gen = generation
+        let conn = connection
         isSyncing = true
-        defer { isSyncing = false }
+        defer { if gen == generation { isSyncing = false } }
         do {
             ensureUIDs(context)
             let local = snapshot(context)
@@ -171,7 +294,9 @@ final class SyncManager {
                 removed.append(key)
             }
 
-            let res = try await request(path: "/api/sync", method: "POST", json: ["since": cursor, "changes": changes])
+            let res = try await request(conn, path: "/api/sync", method: "POST", json: ["since": cursor, "changes": changes])
+            // If another library was opened while waiting, this answer belongs to the one before.
+            try checkCurrent(gen)
             let remote = res["changes"] as? [[String: Any]] ?? []
 
             // Record what the server now holds for what we sent.
@@ -192,10 +317,12 @@ final class SyncManager {
             cursor = (res["cursor"] as? NSNumber)?.intValue ?? cursor
             saveState()
 
-            try await syncPhotos(context: context)
+            try await syncPhotos(context: context, conn: conn, gen: gen)
+            try checkCurrent(gen)
             lastSync = .now
             lastError = nil
         } catch {
+            guard gen == generation else { return }
             applyingRemote = false
             lastError = error.localizedDescription
         }
@@ -203,15 +330,17 @@ final class SyncManager {
 
     // MARK: Photos
 
-    private func syncPhotos(context: ModelContext) async throws {
+    private func syncPhotos(context: ModelContext, conn: Connection, gen: Int) async throws {
         let photos = (try? context.fetch(FetchDescriptor<ShelfPhoto>())) ?? []
         for photo in photos where !photo.uid.isEmpty {
             if !photo.imageData.isEmpty && !state.uploadedPhotos.contains(photo.uid) {
-                _ = try await request(path: "/api/photos/\(photo.uid)", method: "PUT", body: photo.imageData, contentType: "image/jpeg")
+                _ = try await request(conn, path: "/api/photos/\(photo.uid)", method: "PUT", body: photo.imageData, contentType: "image/jpeg")
+                try checkCurrent(gen)
                 state.uploadedPhotos.insert(photo.uid)
                 saveState()
             } else if photo.imageData.isEmpty {
-                if let data = try? await download(path: "/api/photos/\(photo.uid)") {
+                if let data = try? await download(conn, path: "/api/photos/\(photo.uid)") {
+                    try checkCurrent(gen)
                     photo.imageData = data
                     state.uploadedPhotos.insert(photo.uid)
                 }
@@ -436,13 +565,17 @@ final class SyncManager {
 
     // MARK: HTTP
 
-    private func request(base: String? = nil, path: String, method: String, json: [String: Any]? = nil,
+    /// A server address and the token for one library, captured when a piece of work begins.
+    private struct Connection { let base: String; let token: String }
+    private var connection: Connection { Connection(base: serverURL, token: token) }
+
+    private func request(_ conn: Connection, path: String, method: String, json: [String: Any]? = nil,
                          body: Data? = nil, contentType: String? = nil, auth: Bool = true) async throws -> [String: Any] {
-        guard let url = URL(string: (base ?? serverURL) + path) else { throw ServerError(message: "Invalid server address.") }
+        guard let url = URL(string: conn.base + path) else { throw ServerError(message: "Invalid server address.") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 60
-        if auth { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if auth { req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization") }
         if let json {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: json)
@@ -459,10 +592,10 @@ final class SyncManager {
         return obj
     }
 
-    private func download(path: String) async throws -> Data {
-        guard let url = URL(string: serverURL + path) else { throw ServerError(message: "Invalid server address.") }
+    private func download(_ conn: Connection, path: String) async throws -> Data {
+        guard let url = URL(string: conn.base + path) else { throw ServerError(message: "Invalid server address.") }
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: req)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ServerError(message: "Photo not on server") }
         return data

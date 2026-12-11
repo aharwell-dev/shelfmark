@@ -246,7 +246,8 @@ struct LibraryDocument: FileDocument {
 
 /// Writes dated backups into a folder the user picks once (normally in iCloud Drive, so the
 /// files sync to their other devices). Works with a free Apple developer account, which can't
-/// use CloudKit. Keeps the ten most recent backups.
+/// use CloudKit. The folder and the automatic setting are shared by every library; backups are
+/// made per library, and the ten most recent of each library are kept.
 enum BackupManager {
     private static let bookmarkKey = "backupFolderBookmark"
     private static let lastBackupKey = "lastBackupDate"
@@ -260,10 +261,47 @@ enum BackupManager {
     }()
 
     static var isConfigured: Bool { UserDefaults.standard.data(forKey: bookmarkKey) != nil }
-    static var lastBackup: Date? { UserDefaults.standard.object(forKey: lastBackupKey) as? Date }
     static var automatic: Bool {
         get { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: autoKey) }
+    }
+
+    private static func backupDateKey(for id: String) -> String {
+        id == LibraryInfo.defaultID ? lastBackupKey : "\(lastBackupKey).\(id)"
+    }
+
+    /// When the library was last backed up.
+    static func lastBackup(for id: String) -> Date? {
+        UserDefaults.standard.object(forKey: backupDateKey(for: id)) as? Date
+    }
+
+    /// Forgets a deleted library's backup date. Its backup files are left in the folder.
+    static func forget(libraryID id: String) {
+        UserDefaults.standard.removeObject(forKey: backupDateKey(for: id))
+    }
+
+    /// A library name made safe to use in a file name.
+    static func fileSafe(_ name: String) -> String {
+        let cleaned = name.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Library" : cleaned
+    }
+
+    /// The first library keeps the original names ("Shelfmark Backup 2026-12-11 0930.json"); others
+    /// add their name and a few characters of their id ("Shelfmark Backup (Studio · a1b2) 2026-12-11 0930.json").
+    static func filePrefix(for library: LibraryInfo) -> String {
+        library.isDefault ? prefix : "\(prefix)(\(fileSafe(library.name)) · \(library.shortID)) "
+    }
+
+    /// Whether a file in the backup folder is one of this library's backups. Matched on the id,
+    /// so renaming a library doesn't lose track of its earlier backups.
+    static func isBackup(_ fileName: String, of library: LibraryInfo) -> Bool {
+        guard fileName.hasPrefix(prefix), fileName.hasSuffix(".json") else { return false }
+        let rest = fileName.dropFirst(prefix.count)
+        if library.isDefault { return rest.first?.isNumber == true }
+        // The id sits just before the 20-character "yyyy-MM-dd HHmm.json" ending, so a library
+        // name that happens to contain " · xxxx) " can't make another library's files match.
+        return rest.hasPrefix("(") && rest.dropLast(20).hasSuffix(" · \(library.shortID)) ")
     }
 
     static var folderName: String? { resolveFolder()?.lastPathComponent }
@@ -288,12 +326,15 @@ enum BackupManager {
         return url
     }
 
-    /// Writes a backup now. Returns the file name.
+    /// Writes a backup of the current library now. Returns the file name.
     @MainActor @discardableResult
     static func backUp(context: ModelContext) async throws -> String {
         guard let folder = resolveFolder() else { throw CocoaError(.fileNoSuchFile) }
+        // Only the open library's context is backed up, under that library's name.
+        guard LibraryManager.shared.isCurrent(context) else { throw CocoaError(.userCancelled) }
+        let library = LibraryManager.shared.current
         let archive = try LibraryArchive.make(from: context)
-        let name = prefix + stampFormatter.string(from: Date()) + ".json"
+        let name = filePrefix(for: library) + stampFormatter.string(from: Date()) + ".json"
 
         try await Task.detached(priority: .utility) {
             let data = try archive.encoded()
@@ -306,23 +347,23 @@ enum BackupManager {
                 do { try data.write(to: url, options: .atomic) } catch { writeError = error }
             }
             if let e = coordError ?? writeError { throw e }
-            // Keep the ten most recent backups.
+            // Keep this library's ten most recent backups (names end with the date and time).
             let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            let backups = files.filter { $0.lastPathComponent.hasPrefix("Shelfmark Backup ") }
-                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            let backups = files.filter { BackupManager.isBackup($0.lastPathComponent, of: library) }
+                .sorted { $0.lastPathComponent.suffix(20) > $1.lastPathComponent.suffix(20) }
             for old in backups.dropFirst(10) { try? FileManager.default.removeItem(at: old) }
         }.value
 
-        UserDefaults.standard.set(Date(), forKey: lastBackupKey)
+        UserDefaults.standard.set(Date(), forKey: backupDateKey(for: library.id))
         return name
     }
 
-    /// Called when the app goes to the background: backs up if automatic backup is on and the
-    /// last one is more than a day old.
+    /// Called when the app goes to the background: backs up the current library if automatic
+    /// backup is on and its last backup is more than a day old.
     @MainActor
     static func backUpIfDue(context: ModelContext) {
         guard automatic, isConfigured else { return }
-        if let last = lastBackup, Date().timeIntervalSince(last) < 24 * 3600 { return }
+        if let last = lastBackup(for: LibraryManager.shared.currentID), Date().timeIntervalSince(last) < 24 * 3600 { return }
         let token = UIApplication.shared.beginBackgroundTask(withName: "Shelfmark backup", expirationHandler: nil)
         Task { @MainActor in
             _ = try? await backUp(context: context)

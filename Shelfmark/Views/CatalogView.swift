@@ -8,6 +8,7 @@ struct CatalogView: View {
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
     @Environment(Router.self) private var router
     @Environment(\.modelContext) private var context
+    @Environment(LibraryManager.self) private var libraries
     @State private var query = ""
     @State private var sort: SortOrder = .callNumber
     @State private var layout: Layout = .list
@@ -17,6 +18,8 @@ struct CatalogView: View {
     @State private var aiWorking = false
     @State private var aiError: String?
     @State private var pendingDelete: Book?
+    @State private var newLibrary = false
+    @State private var managingLibraries = false
 
     enum SortOrder: String, CaseIterable, Identifiable {
         case callNumber = "Call no.", title = "Title", author = "Author", location = "Location", recent = "Recent"
@@ -88,8 +91,34 @@ struct CatalogView: View {
                     }
                 }
             }
-            .navigationTitle("Catalog")
+            // The title names the open library; its menu switches between libraries.
+            .navigationTitle(libraries.current.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarTitleMenu {
+                ForEach(libraries.libraries) { library in
+                    Button {
+                        libraries.open(library.id)
+                    } label: {
+                        if library.id == libraries.currentID {
+                            Label(library.name, systemImage: "checkmark")
+                        } else {
+                            Text(library.name)
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    if let reason = libraries.switchBlockedReason { libraries.notice = reason } else { newLibrary = true }
+                } label: {
+                    Label("New Library…", systemImage: "plus")
+                }
+                Button { managingLibraries = true } label: {
+                    Label("Manage Libraries…", systemImage: "books.vertical")
+                }
+            }
             .navigationDestination(for: Book.self) { BookDetailView(book: $0) }
+            .navigationDestination(isPresented: $managingLibraries) { LibrariesView() }
+            .newLibraryPrompt(isPresented: $newLibrary)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink { SubjectIndexView() } label: { Label("Subjects", systemImage: "tag") }

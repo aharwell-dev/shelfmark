@@ -8,13 +8,42 @@ struct ShelfmarkApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            LibraryHost()
                 .environment(router)
                 .environment(queue)
                 .preferredColorScheme(.dark)
                 .tint(Theme.signal)
         }
-        .modelContainer(for: [Room.self, Cluster.self, Bookcase.self, Shelf.self, ShelfPhoto.self, Book.self])
+    }
+}
+
+/// Opens the current library and builds the interface on it. The interface is rebuilt from
+/// scratch whenever the library changes, so no screen keeps records from the one before.
+struct LibraryHost: View {
+    @Environment(Router.self) private var router
+    @Environment(ScanQueue.self) private var queue
+    @State private var libraries = LibraryManager.shared
+    @State private var showNotice = false
+
+    var body: some View {
+        Group {
+            if let container = libraries.container {
+                RootView()
+                    .modelContainer(container)
+                    .id(libraries.currentID)
+            } else {
+                // The library's store couldn't be opened: say so, and offer the other libraries.
+                NavigationStack { LibrariesView() }
+            }
+        }
+        .environment(libraries)
+        .onAppear { libraries.attach(router: router, queue: queue) }
+        .onChange(of: libraries.notice) { _, notice in showNotice = notice != nil }
+        .alert("Libraries", isPresented: $showNotice) {
+            Button("OK") { libraries.notice = nil }
+        } message: {
+            Text(libraries.notice ?? "")
+        }
     }
 }
 
@@ -32,6 +61,14 @@ final class Router {
     func find(_ book: Book) {
         highlighted = book
         tab = .finder
+    }
+
+    /// Clears everything that points into the current library (used when switching libraries).
+    func reset() {
+        tab = .catalog
+        highlighted = nil
+        reviewShelf = nil
+        fullBookcase = nil
     }
 }
 
