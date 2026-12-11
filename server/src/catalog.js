@@ -244,9 +244,31 @@ function modsRole(n) {
   return RELATOR_CODES[txt(code).toLowerCase()] || "";
 }
 
+const orderedXml = new XMLParser({ ignoreAttributes: true, removeNSPrefix: true, preserveOrder: true });
+
+/** For each <mods> record, for each <subject>, the child element names in document order
+ * (e.g. ["topic","geographic","topic","temporal"]), so subdivisions keep LC's order. */
+function subjectSequences(xmlText) {
+  let doc; try { doc = orderedXml.parse(xmlText); } catch { return []; }
+  const out = [];
+  const tagOf = (node) => Object.keys(node).find((k) => k !== ":@" && k !== "#text");
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      const tag = tagOf(node);
+      if (!tag) continue;
+      if (tag === "mods") {
+        out.push((node.mods || []).filter((c) => tagOf(c) === "subject").map((c) => (c.subject || []).map(tagOf).filter(Boolean)));
+      } else if (Array.isArray(node[tag])) walk(node[tag]);
+    }
+  };
+  walk(doc);
+  return out;
+}
+
 export function parseMODS(xmlText) {
   let doc; try { doc = xml.parse(xmlText); } catch { return []; }
-  return findMods(doc).map((m) => {
+  const sequences = subjectSequences(xmlText);
+  return findMods(doc).map((m, recordIndex) => {
     const r = { ...emptyRecord(), genres: [], catalogNotes: [], addedEntries: [] };
     const ti = arr(m.titleInfo).find((t) => !t["@type"]) || arr(m.titleInfo)[0] || {};
     r.title = `${txt(ti.nonSort)}${txt(ti.nonSort) && !txt(ti.nonSort).endsWith(" ") ? " " : ""}${txt(ti.title)}`.trim();
@@ -278,15 +300,21 @@ export function parseMODS(xmlText) {
         for (const pl of arr(o.place)) for (const pt of arr(pl.placeTerm)) if (typeof pt === "object" && pt["@type"] === "text" && !r.place) r.place = txt(pt);
       }
     }
-    for (const s of arr(m.subject)) {
+    arr(m.subject).forEach((s, subjectIndex) => {
       const auth = s["@authority"] || "";
-      if (auth && auth !== "lcsh") continue;
+      if (auth && auth !== "lcsh") return;
+      // Values of each kind, consumed in the order the elements appear in the document.
+      const queues = {
+        name: arr(s.name).map((n) => modsNameParts(n).heading),
+        titleInfo: arr(s.titleInfo).map((t) => txt(t.title)),
+      };
+      for (const key of ["topic", "geographic", "temporal", "genre"]) queues[key] = arr(s[key]).map(txt);
+      const order = sequences[recordIndex]?.[subjectIndex]
+        || ["name", "titleInfo", "topic", "geographic", "temporal", "genre"].flatMap((k) => queues[k].map(() => k));
       const parts = [];
-      for (const n of arr(s.name)) { const h = modsNameParts(n).heading; if (h) parts.push(h); }
-      for (const t of arr(s.titleInfo)) if (txt(t.title)) parts.push(txt(t.title));
-      for (const key of ["topic", "geographic", "temporal", "genre"]) arr(s[key]).forEach((x) => txt(x) && parts.push(txt(x)));
+      for (const k of order) { const v = queues[k]?.shift(); if (v) parts.push(v); }
       if (parts.length) r.subjects.push(parts.join(" -- "));
-    }
+    });
     const lcc = arr(m.classification).find((c) => typeof c === "object" && c["@authority"] === "lcc");
     if (lcc) { r.lcCallNumber = txt(lcc); r.callNumberSource = "Library of Congress"; }
     for (const id of arr(m.identifier)) {
