@@ -145,15 +145,24 @@ struct ReviewModeView: View {
 /// Applies the result of the identify flow to a saved book.
 @MainActor
 func applyIdentification(_ record: CatalogRecord?, _ clues: BookClues, to book: Book) {
+    // Start from a clean record so nothing from the earlier identification survives.
+    book.title = ""; book.subtitle = ""; book.authorsText = ""; book.authorHeading = ""
+    book.publisher = ""; book.edition = ""; book.publicationPlace = ""; book.year = ""
+    book.isbn = ""; book.lccn = ""; book.lcCallNumber = ""; book.lcClass = ""; book.callNumberSource = ""
+    book.subjectsText = ""; book.catalogSource = ""; book.catalogURL = ""
     if let record {
         apply(record, to: book)
+        if book.authorsText.isEmpty { book.authorsText = clues.authors.joined(separator: ", ") }
+        if book.title.isEmpty { book.title = clues.title }
     } else {
-        if !clues.title.isEmpty { book.title = clues.title }
-        if !clues.authors.isEmpty { book.authorsText = clues.authors.joined(separator: ", ") }
-        if !clues.publisher.isEmpty { book.publisher = clues.publisher }
-        if !clues.isbn.isEmpty { book.isbn = clues.isbn }
+        book.title = clues.title
+        book.authorsText = clues.authors.joined(separator: ", ")
+        book.publisher = clues.publisher
+        book.isbn = clues.isbn
         book.catalogStatus = book.title.isEmpty ? .pending : .notFound
     }
+    // The owner identified it, so it counts as confirmed.
+    if !book.title.isEmpty { book.verified = true }
 }
 
 /// The book's spine cut from the shelf photograph, with its neighbours dimmed for context.

@@ -671,9 +671,10 @@ private struct DraftEditor: View {
             .sheet(isPresented: $identifying) {
                 IdentifyBookView(initialTitle: title, initialAuthors: authors,
                                  spineText: book.reading.spineText, designNotes: book.reading.graphicNotes) { record, clues in
+                    // Replace the earlier identification entirely.
                     book.reading.title = record?.title ?? clues.title
-                    book.reading.authors = record?.authors ?? clues.authors
-                    if !clues.publisher.isEmpty { book.reading.publisher = clues.publisher }
+                    book.reading.authors = record?.authors.isEmpty == false ? record!.authors : clues.authors
+                    book.reading.publisher = record?.publisher ?? clues.publisher
                     book.catalog = record
                     title = book.reading.title
                     authors = book.displayAuthors

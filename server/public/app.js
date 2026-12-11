@@ -948,9 +948,10 @@ function openIdentify(uid) {
   modal(`<h3>Identify book</h3><p class="muted" style="font-size:13px">${esc(address(b))}${b.spineText ? ` · spine: “${esc(b.spineText)}”` : ""}</p>
     <label class="drop" id="drop" style="display:block;margin-top:16px"><input type="file" id="cover" accept="image/*" hidden>
       <b>Upload a photo of the cover</b><br><span style="font-size:13px">or the title page, or the copyright page with the ISBN (best for identifying the edition). Drag a file here or click.</span></label>
+    ${b.title ? `<p class="muted" style="font-size:13px;margin-top:12px">Currently identified as “${esc(b.title)}”${b.authorsText ? ` by ${esc(b.authorsText)}` : ""}. This isn’t used in the search; choosing a new record replaces it entirely.</p>` : ""}
     <form id="typed" style="margin-top:6px"><div class="label" style="margin-top:16px">Or type it in</div>
-      <div class="two"><div><label class="f">Title</label><input class="field" name="title" value="${esc(b.title || "")}"></div>
-      <div><label class="f">Author(s)</label><input class="field" name="authors" value="${esc(b.authorsText || "")}"></div>
+      <div class="two"><div><label class="f">Title</label><input class="field" name="title" placeholder="e.g. The Vision Machine"></div>
+      <div><label class="f">Author(s)</label><input class="field" name="authors" placeholder="e.g. Paul Virilio"></div>
       <div><label class="f">Publisher (optional)</label><input class="field" name="publisher" placeholder="Helps find the right edition"></div>
       <div><label class="f">ISBN (optional)</label><input class="field" name="isbn" placeholder="From the copyright page or back cover"></div></div>
       <div class="foot" style="justify-content:flex-start"><button class="btn ghost">Find catalog record</button></div></form>
@@ -987,14 +988,22 @@ function openIdentify(uid) {
       status(state.health.claude ? "Searching the Library of Congress and other catalogs; researching online if needed…" : "Searching the Library of Congress and other catalogs…", true);
       try {
         const res = await api("/api/lookup", { method: "POST", body: { title: d.title, authors: d.authors.split(",").map((s) => s.trim()).filter(Boolean),
-          publisher: d.publisher, isbn: d.isbn.replace(/\D/g, ""), spineText: b.spineText, designNotes: b.graphicNotes } });
+          publisher: d.publisher, isbn: d.isbn.replace(/\D/g, "") } });   // nothing from the current record
         status(res.record ? "Found a record." : ""); show(res.record);
       } catch (err) { status(err.message); }
     });
     m.querySelector("#use").addEventListener("click", () => {
-      if (record) update("book", uid, applyRecord(b, record));
-      else if (typed) update("book", uid, { title: typed.title || b.title, authorsText: typed.authors || b.authorsText, publisher: typed.publisher || b.publisher,
-                                            isbn: (typed.isbn || "").replace(/\D/g, ""), catalogStatusRaw: typed.title ? "notFound" : "pending" });
+      // Replace the earlier identification entirely, then mark it confirmed (the owner identified it).
+      const blank = { title: "", subtitle: "", authorsText: "", authorHeading: "", publisher: "", edition: "", publicationPlace: "", year: "",
+                      isbn: "", lccn: "", lcCallNumber: "", lcClass: "", callNumberSource: "", subjectsText: "", catalogSource: "", catalogURL: "" };
+      if (record) {
+        const r = applyRecord({ ...b, ...blank }, record);
+        if (!r.authorsText && typed?.authors) r.authorsText = typed.authors;
+        update("book", uid, { ...blank, ...r, verified: true });
+      } else if (typed) {
+        update("book", uid, { ...blank, title: typed.title || "", authorsText: typed.authors || "", publisher: typed.publisher || "",
+                              isbn: (typed.isbn || "").replace(/\D/g, ""), catalogStatusRaw: typed.title ? "notFound" : "pending", verified: !!typed.title });
+      }
       close(); toast("Book updated");
     });
   });

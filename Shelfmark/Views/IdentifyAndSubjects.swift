@@ -4,9 +4,14 @@ import PhotosUI
 
 // MARK: - Identify a book
 
-/// Identifies a book the spine reader couldn't, either from a typed title and author or from a
-/// photograph of the cover, title page or copyright page, then looks up its catalog record.
+/// Identifies a book the spine reader couldn't, or got wrong, either from a typed title and author
+/// or from a photograph of the cover, title page or copyright page, then looks up its catalog record.
+///
+/// It starts from a clean slate: nothing from the current record (title, ISBN, publisher, or the
+/// original spine reading) is used in the search, so a wrong identification can't steer the new one.
+/// The current identification is only shown for reference.
 struct IdentifyBookView: View {
+    /// The book's current (possibly wrong) title and authors, shown for reference only.
     let initialTitle: String
     let initialAuthors: String
     var spineText: String = ""
@@ -54,6 +59,12 @@ struct IdentifyBookView: View {
                     Text("The front cover, title page, or the copyright page with the ISBN all work. The copyright page identifies the edition most precisely.")
                 }
 
+                if !initialTitle.isEmpty {
+                    Section {
+                        Text("Currently identified as “\(initialTitle)”\(initialAuthors.isEmpty ? "" : " by \(initialAuthors)"). This won’t be used in the search; choosing a new record replaces it entirely.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section("Or type it in") {
                     TextField("Title", text: $title)
                     TextField("Author(s), comma separated", text: $authors)
@@ -84,11 +95,7 @@ struct IdentifyBookView: View {
             .navigationTitle("Identify book")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-            .onAppear {
-                guard !loaded else { return }
-                loaded = true
-                title = initialTitle; authors = initialAuthors
-            }
+            .onAppear { loaded = true }
             .onChange(of: coverItem) { _, item in
                 guard let item else { return }
                 Task {
@@ -103,7 +110,7 @@ struct IdentifyBookView: View {
     private var clues: BookClues {
         BookClues(title: title,
                   authors: authors.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
-                  publisher: publisher, spineText: spineText, designNotes: designNotes,
+                  publisher: publisher, spineText: "", designNotes: "",
                   isbn: isbn.filter(\.isNumber))
     }
 
