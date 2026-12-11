@@ -23,6 +23,9 @@ struct IdentifyBookView: View {
     @State private var authors = ""
     @State private var publisher = ""
     @State private var isbn = ""
+    @State private var keywords = ""
+    @State private var candidates: [CatalogRecord] = []
+    @State private var chosen: Int?
     @State private var coverImage: UIImage?
     @State private var coverItem: PhotosPickerItem?
     @State private var status: String?
@@ -65,13 +68,39 @@ struct IdentifyBookView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                Section("Or type it in") {
-                    TextField("Title", text: $title)
-                    TextField("Author(s), comma separated", text: $authors)
-                    TextField("Publisher (helps find the edition)", text: $publisher)
+                Section {
+                    TextField("Title, or part of it", text: $title)
+                    TextField("Author, editor or institution", text: $authors)
+                    TextField("Publisher (optional)", text: $publisher)
                     TextField("ISBN (optional)", text: $isbn).keyboardType(.numbersAndPunctuation)
-                    Button(working ? "Searching…" : "Find catalog record") { Task { await search() } }
-                        .disabled(working || (title.isEmpty && isbn.isEmpty))
+                    TextField("Other details, e.g. exhibition catalogue, 1990s", text: $keywords, axis: .vertical)
+                    Button(working ? "Searching…" : "Find possible matches") { Task { await search() } }
+                        .disabled(working || (title.isEmpty && authors.isEmpty && keywords.isEmpty && isbn.isEmpty))
+                } header: {
+                    Text("Or describe it")
+                } footer: {
+                    Text("Use whatever you know. For an exhibition catalogue, try the subject plus the museum and the decade.")
+                }
+
+                if !candidates.isEmpty {
+                    Section("Choose the book you have") {
+                        ForEach(Array(candidates.enumerated()), id: \.offset) { i, c in
+                            Button { Task { await choose(i) } } label: {
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text([c.title, c.subtitle].filter { !$0.isEmpty }.joined(separator: " : ")).bold()
+                                            .foregroundStyle(Theme.ink).multilineTextAlignment(.leading)
+                                        Text([c.authors.joined(separator: ", "), c.publisher, c.year].filter { !$0.isEmpty }.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(Theme.inkMuted)
+                                        if !c.isbn.isEmpty { Text("ISBN \(c.isbn)").font(Theme.mono(10)).foregroundStyle(Theme.inkMuted) }
+                                    }
+                                    Spacer()
+                                    if chosen == i { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.signal) }
+                                }
+                            }
+                            .disabled(working)
+                        }
+                    }
                 }
 
                 if let status {
@@ -84,9 +113,9 @@ struct IdentifyBookView: View {
                         Button("Use this record") { onUse(record, clues); dismiss() }
                             .bold()
                     }
-                } else if searched && !working {
+                } else if searched && !working && candidates.isEmpty {
                     Section {
-                        Text("No catalog record found. You can still save the title and author you entered.")
+                        Text("Nothing found. Try fewer or different words, or save what you typed.")
                             .font(.footnote)
                         Button("Save without a catalog record") { onUse(nil, clues); dismiss() }
                     }
@@ -111,7 +140,7 @@ struct IdentifyBookView: View {
         BookClues(title: title,
                   authors: authors.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
                   publisher: publisher, spineText: "", designNotes: "",
-                  isbn: isbn.filter(\.isNumber))
+                  isbn: isbn.filter(\.isNumber), keywords: keywords)
     }
 
     private func readCover(_ image: UIImage) async {
@@ -126,19 +155,39 @@ struct IdentifyBookView: View {
             authors = r.authors.joined(separator: ", ")
             publisher = r.publisher
             isbn = r.isbn
-            status = r.notes.isEmpty ? "Read the cover." : r.notes
+            keywords = [r.edition, r.year].filter { !$0.isEmpty }.joined(separator: ", ")
             await search()
         } catch {
             status = error.localizedDescription
         }
     }
 
+    /// Lists the possible books for what was entered.
     private func search() async {
         working = true
-        status = "Searching the Library of Congress and other catalogs…"
+        record = nil; chosen = nil; candidates = []
+        status = AppSettings.deepCatalogSearch ? "Searching library catalogs, booksellers and the web…" : "Searching library catalogs…"
         defer { working = false; searched = true }
-        record = await CatalogService().lookup(clues, deep: AppSettings.deepCatalogSearch)
-        status = record == nil ? nil : "Found a record."
+        candidates = await CatalogService().findCandidates(clues, deep: AppSettings.deepCatalogSearch)
+        status = candidates.isEmpty ? nil : "Choose the book you have."
+    }
+
+    /// The owner picked a book: get its Library of Congress record (verified), or use the match as found.
+    private func choose(_ i: Int) async {
+        guard candidates.indices.contains(i) else { return }
+        let c = candidates[i]
+        chosen = i
+        working = true
+        status = "Getting the Library of Congress record for this book…"
+        defer { working = false }
+        let exact = BookClues(title: c.title, authors: c.authors, publisher: c.publisher, isbn: c.isbn)
+        if let r = await CatalogService().lookup(exact, deep: AppSettings.deepCatalogSearch) {
+            record = r
+            status = r.lcCallNumber.isEmpty ? "No Library of Congress number yet; you can use this and look it up again later." : "Found the Library of Congress record."
+        } else {
+            record = c
+            status = "No Library of Congress record found; you can still use this match."
+        }
     }
 }
 

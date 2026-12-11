@@ -84,6 +84,8 @@ struct BookClues: Sendable {
     var spineText: String = ""
     var designNotes: String = ""
     var isbn: String = ""
+    /// Anything else the owner knows ("exhibition catalogue, Carnegie Museum of Art, 1990s").
+    var keywords: String = ""
 }
 
 /// Finds Library of Congress cataloging for a book, trying sources from most to least authoritative:
@@ -191,6 +193,54 @@ struct CatalogService {
         if record.authors.isEmpty { record.authors = clues.authors }
         record.normalize()
         return record
+    }
+
+    /// Possible books for what the owner knows (title or part of it, author/editor/institution,
+    /// other details). Searches Google Books and Open Library by title and free text, adds Claude's
+    /// web-search suggestions when little is found or details were given, and returns up to eight
+    /// distinct editions, best first. The owner picks one; `lookup` then gets its LC record.
+    func findCandidates(_ clues: BookClues, deep: Bool) async -> [CatalogRecord] {
+        let title = clues.title.trimmingCharacters(in: .whitespaces)
+        let free = ([title] + clues.authors + [clues.publisher, clues.keywords])
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+        guard !free.isEmpty || !clues.isbn.isEmpty else { return [] }
+        let author = clues.authors.first ?? ""
+
+        async let g1 = googleBooks(title: "", author: "", isbn: "", freeText: free)
+        async let o1 = openLibrarySearch(title: "", author: "", freeText: free)
+        var found = (await g1) + (await o1)
+        if !title.isEmpty {
+            found += await googleBooks(title: title, author: author, isbn: "")
+            found += await openLibrarySearch(title: title, author: author)
+        }
+        if !clues.isbn.isEmpty { found += await googleBooks(title: "", author: "", isbn: clues.isbn) }
+        found = found.filter { !$0.title.isEmpty }
+
+        let wanted = TextMatch.tokens(free)
+        func rank(_ c: CatalogRecord) -> Double {
+            let have = TextMatch.tokens([c.title, c.subtitle, c.authors.joined(separator: " "), c.publisher, c.year].joined(separator: " "))
+            var s = wanted.isEmpty ? 0 : Double(wanted.intersection(have).count) / Double(wanted.count)
+            if !title.isEmpty { s += TextMatch.score(title, c.title + " " + c.subtitle) }
+            switch MatchCheck.authorsMatch(clues.authors, c) { case true?: s += 0.4; case false?: s -= 0.4; case nil: break }
+            if !clues.isbn.isEmpty, c.isbn == clues.isbn { s += 1 }
+            return s
+        }
+        var scored = found.map { ($0, rank($0)) }.filter { $0.1 > 0.25 }
+
+        if deep, scored.count < 3 || !clues.keywords.isEmpty,
+           let suggestions = try? await LibrarianService().suggest(clues) {
+            scored += suggestions.map { ($0, rank($0) + 0.3) }
+        }
+
+        var seen = Set<String>()
+        var out: [CatalogRecord] = []
+        for (c, _) in scored.sorted(by: { $0.1 > $1.1 }) {
+            let key = [c.title.lowercased(), String(c.year.prefix(4)), c.publisher.lowercased().split(separator: " ").first.map(String.init) ?? ""].joined(separator: "|")
+            guard seen.insert(key).inserted else { continue }
+            var n = c; n.normalize(); out.append(n)
+            if out.count == 8 { break }
+        }
+        return out
     }
 
     /// How well a verified candidate matches: title, then author, publisher and ISBN.

@@ -202,6 +202,73 @@ struct LibrarianService {
     }
 }
 
+// MARK: - Suggesting possible books
+
+extension LibrarianService {
+    private static let suggestTool: [String: Any] = [
+        "name": "record_possible_books",
+        "description": "Record the books that best fit the description, most likely first. Call this exactly once.",
+        "strict": true,
+        "input_schema": [
+            "type": "object",
+            "properties": [
+                "books": ["type": "array", "items": [
+                    "type": "object",
+                    "properties": [
+                        "title": ["type": "string"], "subtitle": ["type": "string"],
+                        "authors": ["type": "array", "items": ["type": "string"],
+                                    "description": "Authors, or editors / the issuing institution for catalogues"],
+                        "publisher": ["type": "string"], "year": ["type": "string"], "isbn": ["type": "string"], "notes": ["type": "string"]
+                    ],
+                    "required": ["title", "subtitle", "authors", "publisher", "year", "isbn", "notes"],
+                    "additionalProperties": false
+                ]]
+            ],
+            "required": ["books"],
+            "additionalProperties": false
+        ]
+    ]
+
+    /// Up to five real books that fit a partial description (useful for exhibition catalogues).
+    func suggest(_ clues: BookClues) async throws -> [CatalogRecord] {
+        var lines: [String] = []
+        if !clues.title.isEmpty { lines.append("Title (may be partial): \(clues.title)") }
+        if !clues.authors.isEmpty { lines.append("Author/editor: \(clues.authors.joined(separator: "; "))") }
+        if !clues.publisher.isEmpty { lines.append("Publisher: \(clues.publisher)") }
+        if !clues.isbn.isEmpty { lines.append("ISBN: \(clues.isbn)") }
+        if !clues.keywords.isEmpty { lines.append("Other details: \(clues.keywords)") }
+        let prompt = "A book in a private library, described by its owner:\n" + lines.joined(separator: "\n") +
+            "\n\nFind the real published books that fit, using library catalogs (Library of Congress, WorldCat), publisher and museum " +
+            "sites, and booksellers. For exhibition catalogues, list the institution or editors as authors and include the exhibition " +
+            "year. Give exact titles as published. Up to five, most likely first; use notes for what distinguishes each (edition, " +
+            "exhibition venue, format). Never invent a book or an ISBN."
+        var messages: [[String: Any]] = [["role": "user", "content": prompt]]
+        for _ in 0..<3 {
+            let body: [String: Any] = [
+                "model": AppSettings.model, "max_tokens": 8000, "output_config": ["effort": "medium"],
+                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 5], Self.suggestTool],
+                "tool_choice": ["type": "auto"], "messages": messages
+            ]
+            let response = try await ClaudeClient().send(body, timeout: 300)
+            let content = response["content"] as? [[String: Any]] ?? []
+            if let call = content.first(where: { $0["type"] as? String == "tool_use" && $0["name"] as? String == "record_possible_books" }),
+               let input = call["input"] as? [String: Any] {
+                return (input["books"] as? [[String: Any]] ?? []).prefix(5).map { x in
+                    var r = CatalogRecord()
+                    r.title = x["title"] as? String ?? ""; r.subtitle = x["subtitle"] as? String ?? ""
+                    r.authors = x["authors"] as? [String] ?? []; r.publisher = x["publisher"] as? String ?? ""
+                    r.year = x["year"] as? String ?? ""; r.isbn = x["isbn"] as? String ?? ""
+                    r.sources = ["Claude research (web)"]
+                    return r
+                }
+            }
+            guard response["stop_reason"] as? String == "pause_turn" else { return [] }
+            messages = [messages[0], ["role": "assistant", "content": content]]
+        }
+        return []
+    }
+}
+
 // MARK: - Cover reading
 
 /// Identifies a book from a photo of its cover or title page.
