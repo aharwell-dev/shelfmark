@@ -407,7 +407,7 @@ struct WebCompanionSection: View {
                 }
                 Button("Disconnect this iPhone", role: .destructive) { confirmDisconnect = true }
             } else {
-                TextField("Server address, e.g. shelfmark.example.org", text: $server)
+                TextField("Server, e.g. http://Your-Mac.local:8787", text: $server)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                 TextField("Library name", text: $name)
                 TextField("Signup code (if the server requires one)", text: $signupCode)

@@ -104,7 +104,14 @@ final class SyncManager {
 
     private static func normalize(_ s: String) -> String {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !t.lowercased().hasPrefix("http://") && !t.lowercased().hasPrefix("https://") { t = "https://" + t }
+        if !t.lowercased().hasPrefix("http://") && !t.lowercased().hasPrefix("https://") {
+            // A server on the home network (a Mac's ".local" name or an IP address) runs plain HTTP;
+            // anything else is assumed to be a hosted server with HTTPS.
+            let host = t.split(separator: "/").first.map(String.init)?.split(separator: ":").first.map(String.init) ?? t
+            let isLocal = host.lowercased().hasSuffix(".local") || host == "localhost"
+                || host.allSatisfy { $0.isNumber || $0 == "." }
+            t = (isLocal ? "http://" : "https://") + t
+        }
         while t.hasSuffix("/") { t.removeLast() }
         return t
     }
