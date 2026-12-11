@@ -288,13 +288,29 @@ final class SyncManager {
             "catalogURL": b.catalogURL, "verified": b.verified, "position": b.position,
             "boxX0": b.boxX0, "boxX1": b.boxX1, "boxY0": b.boxY0, "boxY1": b.boxY1, "dateAdded": ms(b.dateAdded),
             "shelfUid": b.shelf?.uid ?? "", "photoUid": b.photo?.uid ?? "",
-            "spineTitle": b.spineTitle, "spineAuthors": b.spineAuthors
+            "spineTitle": b.spineTitle, "spineAuthors": b.spineAuthors,
+            "physicalDescription": b.physicalDescription, "genresText": b.genresText,
+            "tableOfContents": b.tableOfContents, "catalogNotes": b.catalogNotes, "addedEntries": b.addedEntries,
+            "recordSource": b.recordSource, "oclcNumber": b.oclcNumber, "callNumberLocal": b.callNumberLocal,
+            "callNumberBasis": b.callNumberBasis, "noLCRecord": b.noLCRecord
         ]
     }
+
+    /// Book fields added with RDA/MARC detail. While empty they are left out of the fingerprint, so
+    /// adding them doesn't make every existing book look changed (and overwrite newer web edits).
+    private static let optionalBookKeys: Set<String> = [
+        "physicalDescription", "genresText", "tableOfContents", "catalogNotes", "addedEntries",
+        "recordSource", "oclcNumber", "callNumberLocal", "callNumberBasis", "noLCRecord"
+    ]
 
     private func ms(_ d: Date) -> Double { (d.timeIntervalSince1970 * 1000).rounded() }
 
     private static func fingerprint(_ data: [String: Any]) -> String {
+        var data = data
+        for key in optionalBookKeys {
+            if let s = data[key] as? String, s.isEmpty { data.removeValue(forKey: key) }
+            else if let b = data[key] as? Bool, !b { data.removeValue(forKey: key) }
+        }
         let json = (try? JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])) ?? Data()
         return SHA256.hash(data: json).map { String(format: "%02x", $0) }.joined()
     }
@@ -398,6 +414,17 @@ final class SyncManager {
         b.callNumberSource = str(d, "callNumberSource"); b.catalogURL = str(d, "catalogURL")
         b.verified = d["verified"] as? Bool ?? false
         b.spineTitle = str(d, "spineTitle"); b.spineAuthors = str(d, "spineAuthors")
+        // Newer fields: only when the server sends them, so an older server can't blank them.
+        if let v = d["physicalDescription"] as? String { b.physicalDescription = v }
+        if let v = d["genresText"] as? String { b.genresText = v }
+        if let v = d["tableOfContents"] as? String { b.tableOfContents = v }
+        if let v = d["catalogNotes"] as? String { b.catalogNotes = v }
+        if let v = d["addedEntries"] as? String { b.addedEntries = v }
+        if let v = d["recordSource"] as? String { b.recordSource = v }
+        if let v = d["oclcNumber"] as? String { b.oclcNumber = v }
+        if let v = d["callNumberBasis"] as? String { b.callNumberBasis = v }
+        if let v = d["callNumberLocal"] as? Bool { b.callNumberLocal = v }
+        if let v = d["noLCRecord"] as? Bool { b.noLCRecord = v }
         b.position = int(d, "position")
         b.boxX0 = dbl(d, "boxX0"); b.boxX1 = dbl(d, "boxX1"); b.boxY0 = dbl(d, "boxY0"); b.boxY1 = dbl(d, "boxY1")
         if let t = (d["dateAdded"] as? NSNumber)?.doubleValue, t > 0 { b.dateAdded = Date(timeIntervalSince1970: t / 1000) }

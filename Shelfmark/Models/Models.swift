@@ -216,6 +216,28 @@ final class Book {
     var spineTitle: String = ""
     var spineAuthors: String = ""
 
+    // RDA/MARC detail (added in v0.3; empty defaults keep existing catalogs readable)
+    /// MARC 300, e.g. "24 pages : illustrations ; 38 cm".
+    var physicalDescription: String = ""
+    /// LCGFT genre/form terms separated by "|", e.g. "Exhibition catalogs" (MARC 655).
+    var genresText: String = ""
+    /// Contents note (MARC 505).
+    var tableOfContents: String = ""
+    /// General cataloging notes, one per line (MARC 500). The owner's own `notes` stay separate.
+    var catalogNotes: String = ""
+    /// Other names, one per line as "Heading — relator" (MARC 700/710).
+    var addedEntries: String = ""
+    /// Where the description came from: "Library of Congress", "Avery Library (Columbia)", "WorldCat", …
+    var recordSource: String = ""
+    /// OCLC number, digits only (MARC 035).
+    var oclcNumber: String = ""
+    /// True when the call number was assigned locally rather than by the Library of Congress.
+    var callNumberLocal: Bool = false
+    /// How a locally assigned number was reached, e.g. "Based on 14 LC records for Piano, Renzo".
+    var callNumberBasis: String = ""
+    /// The owner accepted that no Library of Congress record exists for this book.
+    var noLCRecord: Bool = false
+
     // Location
     var position: Int
     /// Spine bounds in the source photo, normalized 0–1 with origin at top-left.
@@ -304,9 +326,23 @@ final class Book {
         subjectsText.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    /// Genre/form terms (LCGFT), like `subjects`.
+    var genres: [String] {
+        genresText.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Catalog notes, one per line.
+    var catalogNoteLines: [String] {
+        catalogNotes.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Other names (added entries) with their relator terms.
+    var addedEntryLines: [AddedEntry] { AddedEntry.parseAll(addedEntries) }
+
     /// Text used for search: everything a person might type.
     var searchBlob: String {
-        [title, subtitle, authorsText, authorHeading, spineText, publisher, edition, year, isbn, lccn, lcCallNumber, subjectsText, address, notes]
+        [title, subtitle, authorsText, authorHeading, spineText, publisher, edition, year, isbn, lccn, lcCallNumber, subjectsText, address, notes,
+         genresText, catalogNotes, tableOfContents, addedEntries, physicalDescription, oclcNumber]
             .joined(separator: " ")
     }
 
@@ -317,4 +353,39 @@ final class Book {
         // Express spine width relative to photo height so books from different photos compare fairly.
         return w * photo.pixelWidth / photo.pixelHeight
     }
+}
+
+// MARK: - Added entries
+
+/// One "other name" on a record (MARC 700/710): an LC heading and an optional RDA relator term,
+/// written one per line as "Byard, Paul Spencer — author of introduction".
+struct AddedEntry: Hashable, Sendable {
+    var heading: String
+    var relator: String
+
+    /// Separators accepted between heading and relator; the first one found wins.
+    static let separators = [" — ", " – ", " - ", " | "]
+
+    /// Parses one line; nil for a blank line.
+    static func parse(_ line: String) -> AddedEntry? {
+        let s = line.trimmingCharacters(in: .whitespaces)
+        guard !s.isEmpty else { return nil }
+        var best: Range<String.Index>?
+        for sep in separators {
+            if let r = s.range(of: sep), r.lowerBound > s.startIndex, best == nil || r.lowerBound < best!.lowerBound { best = r }
+        }
+        guard let r = best else { return AddedEntry(heading: s, relator: "") }
+        return AddedEntry(heading: String(s[..<r.lowerBound]).trimmingCharacters(in: .whitespaces),
+                          relator: String(s[r.upperBound...]).trimmingCharacters(in: .whitespaces))
+    }
+
+    static func parseAll(_ text: String) -> [AddedEntry] {
+        text.split(whereSeparator: \.isNewline).compactMap { parse(String($0)) }.filter { !$0.heading.isEmpty }
+    }
+
+    /// "Heading — relator", or just the heading.
+    var line: String { relator.isEmpty ? heading : "\(heading) — \(relator)" }
+
+    /// Rewrites a block of lines with the standard " — " separator.
+    static func normalize(_ text: String) -> String { parseAll(text).map(\.line).joined(separator: "\n") }
 }

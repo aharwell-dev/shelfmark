@@ -18,6 +18,14 @@ struct CatalogRecord: Sendable {
     var subjects: [String] = []
     var sources: [String] = []
     var catalogURL: String = ""
+    // RDA/MARC detail
+    var physicalDescription: String = ""
+    var notes: [String] = []            // general notes (MARC 500), not the owner's notes
+    var tableOfContents: String = ""
+    var genres: [String] = []           // LCGFT terms, e.g. "Exhibition catalogs"
+    var addedEntries: [String] = []     // "Heading — relator"
+    var recordSource: String = ""       // "Library of Congress", "Avery Library (Columbia)", "WorldCat", …
+    var oclcNumber: String = ""
 
     var lcClass: String { LCCallNumber.classLetters(lcCallNumber) }
     var isComplete: Bool { !lcCallNumber.isEmpty && !title.isEmpty }
@@ -39,6 +47,17 @@ struct CatalogRecord: Sendable {
         year = LCDate.year(from: year)
         isbn = isbn.replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces)
         lccn = lccn.replacingOccurrences(of: " ", with: "")
+        oclcNumber = oclcNumber.filter { $0.isASCII && $0.isNumber }
+        physicalDescription = physicalDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        tableOfContents = tableOfContents.trimmingCharacters(in: .whitespacesAndNewlines)
+        recordSource = recordSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        notes = notes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        genres = genres.map { g -> String in
+            var t = g.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasSuffix(".") { t.removeLast() }
+            return t
+        }.filter { !$0.isEmpty }.uniqued()
+        addedEntries = addedEntries.compactMap { AddedEntry.parse($0)?.line }.filter { !$0.isEmpty }
     }
 
     /// Takes the Library of Congress's data for this same (already verified) book: its call number,
@@ -54,6 +73,14 @@ struct CatalogRecord: Sendable {
         if place.isEmpty { place = lc.place }
         if publisher.isEmpty { publisher = lc.publisher }
         if year.isEmpty { year = lc.year }
+        // LC's descriptive detail, when its record has it.
+        if !lc.physicalDescription.isEmpty { physicalDescription = lc.physicalDescription }
+        if !lc.notes.isEmpty { notes = lc.notes }
+        if !lc.tableOfContents.isEmpty { tableOfContents = lc.tableOfContents }
+        if !lc.genres.isEmpty { genres = lc.genres }
+        if !lc.addedEntries.isEmpty { addedEntries = lc.addedEntries }
+        if !lc.oclcNumber.isEmpty { oclcNumber = lc.oclcNumber }
+        if recordSource.isEmpty || !lc.lcCallNumber.isEmpty { recordSource = "Library of Congress" }
         if !sources.contains("Library of Congress") { sources.append("Library of Congress") }
     }
 
@@ -72,6 +99,13 @@ struct CatalogRecord: Sendable {
         if lcCallNumber.isEmpty { lcCallNumber = o.lcCallNumber; callNumberSource = o.callNumberSource }
         if subjects.isEmpty { subjects = o.subjects }
         if catalogURL.isEmpty { catalogURL = o.catalogURL }
+        if physicalDescription.isEmpty { physicalDescription = o.physicalDescription }
+        if notes.isEmpty { notes = o.notes }
+        if tableOfContents.isEmpty { tableOfContents = o.tableOfContents }
+        if genres.isEmpty { genres = o.genres }
+        if addedEntries.isEmpty { addedEntries = o.addedEntries }
+        if recordSource.isEmpty { recordSource = o.recordSource }
+        if oclcNumber.isEmpty { oclcNumber = o.oclcNumber }
         for s in o.sources where !sources.contains(s) { sources.append(s) }
     }
 }
@@ -358,6 +392,24 @@ struct CatalogService {
         return r
     }
 
+    /// LC records catalogued under a subject heading that carry an LC call number, used as
+    /// precedent when a call number has to be assigned locally.
+    func lcSubjectPrecedent(_ heading: String) async -> [CatalogRecord] {
+        let h = heading.trimmingCharacters(in: .whitespaces)
+        guard !h.isEmpty else { return [] }
+        let escaped = h.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var c = URLComponents(string: "http://lx2.loc.gov:210/lcdb")!
+        c.queryItems = [
+            URLQueryItem(name: "version", value: "1.1"),
+            URLQueryItem(name: "operation", value: "searchRetrieve"),
+            URLQueryItem(name: "query", value: "dc.subject=\"\(escaped)\""),
+            URLQueryItem(name: "maximumRecords", value: "50"),
+            URLQueryItem(name: "recordSchema", value: "mods")
+        ]
+        guard let url = c.url, let data = await getData(url) else { return [] }
+        return MODSParser.parse(data).filter { !$0.lcCallNumber.isEmpty }
+    }
+
     /// LC permalink record by LCCN; an LCCN from another source must lead to the same book.
     private func lcByLCCN(_ lccn: String, anchor: BookClues) async -> CatalogRecord? {
         let clean = lccn.replacingOccurrences(of: " ", with: "")
@@ -433,11 +485,29 @@ final class MODSParser: NSObject, XMLParserDelegate {
     private var path: [(name: String, attrs: [String: String])] = []
     private var text = ""
     private var subjectParts: [String] = []
-    private var nameParts: [String] = []
-    private var nameDate = ""
-    private var nameIsPrimary = false
+    /// Names and titles inside a <subject>; they lead the heading ("Piano, Renzo -- Exhibitions").
+    private var subjectLead: [String] = []
     private var sawTitle = false
     private var nonSort = ""
+
+    // Names on the current record, resolved into main entry and added entries at its end.
+    private struct ParsedName { var base: String; var heading: String; var corporate: Bool; var primary: Bool; var role: String }
+    private var names: [ParsedName] = []
+    private var namePlain: [String] = []
+    private var nameFamily: [String] = []
+    private var nameGiven: [String] = []
+    private var nameTerms: [String] = []
+    private var nameDate = ""
+    private var nameType = ""
+    private var nameIsPrimary = false
+    private var roleText = ""
+    private var roleCode = ""
+    private var contents: [String] = []
+
+    /// Relator codes used when a name's role is given only as a code.
+    private static let relatorCodes = ["aut": "author", "edt": "editor", "ill": "illustrator", "trl": "translator",
+                                       "pht": "photographer", "ctb": "contributor", "isb": "issuing body",
+                                       "his": "host institution", "aui": "author of introduction"]
 
     static func parse(_ data: Data) -> [CatalogRecord] {
         let delegate = MODSParser()
@@ -450,6 +520,27 @@ final class MODSParser: NSObject, XMLParserDelegate {
 
     private func inside(_ name: String) -> Bool { path.contains { $0.name == name } }
     private func attr(_ element: String, _ key: String) -> String? { path.last { $0.name == element }?.attrs[key] }
+    /// True when the element being closed is a direct child of <mods>.
+    private var topLevel: Bool { path.count >= 2 && path[path.count - 2].name == "mods" }
+
+    /// The name just closed in LC heading form: "Buchanan, Peter, 1942-" (personal) or
+    /// "Parent. Subordinate" (corporate). Nil when it has no name parts.
+    private func nameHeading() -> (base: String, heading: String, corporate: Bool)? {
+        let corporate = nameType == "corporate" || nameType == "conference"
+        var base: String
+        if !nameFamily.isEmpty {
+            base = [nameFamily.joined(separator: " "), nameGiven.joined(separator: " ")].filter { !$0.isEmpty }.joined(separator: ", ")
+        } else if corporate {
+            base = namePlain.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }.joined(separator: ". ")
+        } else {
+            base = (namePlain + nameGiven).joined(separator: " ")
+        }
+        base = base.replacingOccurrences(of: #"[\s,]+$"#, with: "", options: .regularExpression)
+        guard !base.isEmpty else { return nil }
+        if !nameTerms.isEmpty { base += ", " + nameTerms.joined(separator: " ") }
+        if !corporate, base.hasSuffix(".") { base.removeLast() }
+        return (base, nameDate.isEmpty ? base : "\(base), \(nameDate)", corporate)
+    }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -459,9 +550,12 @@ final class MODSParser: NSObject, XMLParserDelegate {
         case "mods":
             current = CatalogRecord()
             sawTitle = false
-        case "subject": subjectParts = []
+            names = []; contents = []
+        case "subject": subjectParts = []; subjectLead = []
         case "name":
-            nameParts = []; nameDate = ""
+            namePlain = []; nameFamily = []; nameGiven = []; nameTerms = []; nameDate = ""
+            roleText = ""; roleCode = ""
+            nameType = attributeDict["type"] ?? ""
             nameIsPrimary = attributeDict["usage"] == "primary"
         case "titleInfo": nonSort = ""
         default: break
@@ -478,23 +572,56 @@ final class MODSParser: NSObject, XMLParserDelegate {
         switch elementName {
         case "nonSort" where inside("titleInfo"):
             nonSort = text
+        case "title" where inside("titleInfo") && inside("subject"):
+            if !value.isEmpty { subjectLead.append(value) }
         case "title" where inside("titleInfo") && !inside("relatedItem"):
             // The first titleInfo without a type is the title proper.
             if !sawTitle && attr("titleInfo", "type") == nil {
                 current?.title = (nonSort + value).trimmingCharacters(in: .whitespaces)
                 sawTitle = true
             }
-        case "subTitle" where inside("titleInfo") && !inside("relatedItem"):
+        case "subTitle" where inside("titleInfo") && !inside("relatedItem") && !inside("subject"):
             if current?.subtitle.isEmpty == true && attr("titleInfo", "type") == nil { current?.subtitle = value }
-        case "namePart" where inside("name") && !inside("subject") && !inside("relatedItem"):
-            if path.last?.attrs["type"] == "date" { nameDate = value } else if !value.isEmpty { nameParts.append(value) }
-        case "name" where !inside("subject") && !inside("relatedItem"):
-            let base = nameParts.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " ,."))
-            guard !base.isEmpty else { break }
-            let heading = nameDate.isEmpty ? base : "\(base), \(nameDate)"
-            // The primary name is the main entry; otherwise the first personal name stands in.
-            if nameIsPrimary || current?.authorHeading.isEmpty == true { current?.authorHeading = heading }
-            current?.authors.append(LCName.displayForm(base))
+        case "namePart" where inside("name") && !inside("relatedItem"):
+            guard !value.isEmpty else { break }
+            switch path.last?.attrs["type"] ?? "" {
+            case "date": if nameDate.isEmpty { nameDate = value }
+            case "family": nameFamily.append(value)
+            case "given": nameGiven.append(value)
+            case "termsOfAddress": nameTerms.append(value)
+            default: namePlain.append(value)
+            }
+        case "roleTerm" where inside("name") && !inside("subject") && !inside("relatedItem"):
+            if path.last?.attrs["type"] == "code" {
+                if roleCode.isEmpty { roleCode = value }
+            } else if roleText.isEmpty {
+                roleText = value
+            }
+        case "name" where inside("subject") && !inside("relatedItem"):
+            if let n = nameHeading() { subjectLead.append(n.heading) }
+        case "name" where !inside("relatedItem"):
+            guard let n = nameHeading() else { break }
+            var role = roleText.replacingOccurrences(of: #"[.,;\s]+$"#, with: "", options: .regularExpression)
+            if role.isEmpty { role = Self.relatorCodes[roleCode.lowercased()] ?? "" }
+            names.append(ParsedName(base: n.base, heading: n.heading, corporate: n.corporate, primary: nameIsPrimary, role: role))
+        case "extent" where inside("physicalDescription") && !inside("relatedItem"):
+            guard !value.isEmpty else { break }
+            if current?.physicalDescription.isEmpty == true { current?.physicalDescription = value }
+            else { current?.physicalDescription += " ; " + value }
+        case "note" where topLevel:
+            if path.last?.attrs["type"] != "statement of responsibility", !value.isEmpty {
+                current?.notes.append(value.components(separatedBy: .newlines).joined(separator: " "))
+            }
+        case "tableOfContents" where topLevel:
+            if !value.isEmpty { contents.append(value) }
+        case "genre" where topLevel:
+            if path.last?.attrs["authority"] == "lcgft", !value.isEmpty {
+                current?.genres.append(value.hasSuffix(".") ? String(value.dropLast()) : value)
+            }
+        case "recordIdentifier" where inside("recordInfo") && !inside("relatedItem"):
+            if (path.last?.attrs["source"] ?? "").lowercased().contains("ocolc"), current?.oclcNumber.isEmpty == true {
+                current?.oclcNumber = value.filter { $0.isASCII && $0.isNumber }
+            }
         case "edition" where inside("originInfo"):
             if current?.edition.isEmpty == true { current?.edition = value }
         case "placeTerm" where inside("originInfo"):
@@ -507,8 +634,9 @@ final class MODSParser: NSObject, XMLParserDelegate {
             if inside("subject") && !value.isEmpty { subjectParts.append(value) }
         case "subject":
             let auth = path.last?.attrs["authority"] ?? ""
-            if !subjectParts.isEmpty && (auth.isEmpty || auth == "lcsh") {
-                current?.subjects.append(subjectParts.joined(separator: " -- "))
+            let parts = subjectLead + subjectParts
+            if !parts.isEmpty && (auth.isEmpty || auth == "lcsh") {
+                current?.subjects.append(parts.joined(separator: " -- "))
             }
         case "classification":
             if path.last?.attrs["authority"] == "lcc", current?.lcCallNumber.isEmpty == true { current?.lcCallNumber = value }
@@ -518,9 +646,22 @@ final class MODSParser: NSObject, XMLParserDelegate {
                 current?.isbn = String(value.split(separator: " ").first ?? "")
             } else if type == "lccn", current?.lccn.isEmpty == true {
                 current?.lccn = value
+            } else if type == "oclc", current?.oclcNumber.isEmpty == true {
+                current?.oclcNumber = value.filter { $0.isASCII && $0.isNumber }
             }
         case "mods":
-            if let r = current { records.append(r) }
+            if var r = current {
+                // The primary name is the main entry; otherwise the first name stands in. The rest are added entries.
+                let main = names.firstIndex { $0.primary } ?? (names.isEmpty ? nil : 0)
+                for (i, n) in names.enumerated() {
+                    if i == main { r.authorHeading = n.heading }
+                    else { r.addedEntries.append(n.role.isEmpty ? n.heading : "\(n.heading) — \(n.role)") }
+                    r.authors.append(n.corporate ? n.base : LCName.displayForm(n.base))
+                }
+                r.tableOfContents = contents.joined(separator: " -- ")
+                r.recordSource = "Library of Congress"
+                records.append(r)
+            }
             current = nil
         default: break
         }
@@ -694,6 +835,14 @@ enum LCCallNumber {
         s = s.replacingOccurrences(of: #"^([A-Z]{1,3}\d+(?:\.\d+)?)\s*\.?\s*([A-Z]\d)"#, with: "$1.$2", options: .regularExpression)
         // Later cutters written with a period: " .Z46" → " Z46"
         s = s.replacingOccurrences(of: #"\s\.([A-Z]\d)"#, with: " $1", options: .regularExpression)
+        // A workmark after the year stays lower case: "1992a".
+        if let re = try? NSRegularExpression(pattern: #"(\s\d{4})([A-Z])(?=\s|$)"#) {
+            let ns = s as NSString
+            for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let r = m.range(at: 2)
+                s = (s as NSString).replacingCharacters(in: r, with: ns.substring(with: r).lowercased())
+            }
+        }
         return s.trimmingCharacters(in: .whitespaces)
     }
 

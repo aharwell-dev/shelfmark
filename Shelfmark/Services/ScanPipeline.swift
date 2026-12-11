@@ -447,9 +447,14 @@ func clearCatalogFields(_ book: Book) {
     book.publisher = ""; book.edition = ""; book.publicationPlace = ""; book.year = ""
     book.isbn = ""; book.lccn = ""; book.lcCallNumber = ""; book.lcClass = ""; book.callNumberSource = ""
     book.subjectsText = ""; book.catalogSource = ""; book.catalogURL = ""
+    book.physicalDescription = ""; book.genresText = ""; book.tableOfContents = ""; book.catalogNotes = ""
+    book.addedEntries = ""; book.recordSource = ""; book.oclcNumber = ""
+    book.callNumberLocal = false; book.callNumberBasis = ""; book.noLCRecord = false
 }
 
-func apply(_ c: CatalogRecord, to book: Book) {
+/// Applies a catalog record to a book. With `keepingCallNumber`, the book's own call number
+/// (for example one assigned locally) is left as it is.
+func apply(_ c: CatalogRecord, to book: Book, keepingCallNumber: Bool = false) {
     if !c.title.isEmpty { book.title = c.title }
     book.subtitle = c.subtitle
     if !c.authors.isEmpty { book.authorsText = c.authors.joined(separator: ", ") }
@@ -460,13 +465,31 @@ func apply(_ c: CatalogRecord, to book: Book) {
     book.year = c.year
     book.isbn = c.isbn
     book.lccn = c.lccn
-    book.lcCallNumber = c.lcCallNumber
-    book.lcClass = c.lcClass
-    book.callNumberSource = c.callNumberSource
+    let lcNumber = c.hasAuthoritativeCallNumber && c.callNumberSource == "Library of Congress"
+    if !keepingCallNumber {
+        book.lcCallNumber = c.lcCallNumber
+        book.lcClass = c.lcClass
+        book.callNumberSource = c.callNumberSource
+        // A call number from a catalog record is not a locally assigned one.
+        book.callNumberLocal = false
+        book.callNumberBasis = ""
+    }
     book.subjectsText = c.subjects.joined(separator: " | ")
     book.catalogSource = c.sources.joined(separator: " + ")
     book.catalogURL = c.catalogURL
-    book.catalogStatus = c.hasAuthoritativeCallNumber ? .matched : .partial
+    book.physicalDescription = c.physicalDescription
+    book.genresText = c.genres.joined(separator: " | ")
+    book.tableOfContents = c.tableOfContents
+    book.catalogNotes = c.notes.joined(separator: "\n")
+    book.addedEntries = c.addedEntries.joined(separator: "\n")
+    book.oclcNumber = c.oclcNumber
+    book.recordSource = c.recordSource.isEmpty && lcNumber ? "Library of Congress" : c.recordSource
+    if lcNumber { book.noLCRecord = false }
+    if keepingCallNumber && book.callNumberLocal && !book.lcCallNumber.isEmpty {
+        book.catalogStatus = .matched
+    } else {
+        book.catalogStatus = c.hasAuthoritativeCallNumber ? .matched : .partial
+    }
 }
 
 /// Runs CPU-heavy image work off the main thread so the camera and UI stay responsive.

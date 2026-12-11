@@ -62,6 +62,17 @@ struct LibraryArchive: Codable {
         var photoOrder: Int?
         var spineTitle: String?
         var spineAuthors: String?
+        // RDA/MARC detail (absent in older files).
+        var physicalDescription: String?
+        var genresText: String?
+        var tableOfContents: String?
+        var catalogNotes: String?
+        var addedEntries: String?
+        var recordSource: String?
+        var oclcNumber: String?
+        var callNumberLocal: Bool?
+        var callNumberBasis: String?
+        var noLCRecord: Bool?
     }
 
     var bookCount: Int { bookcases.reduce(0) { $0 + $1.shelves.reduce(0) { $0 + $1.books.count } } }
@@ -110,7 +121,11 @@ struct LibraryArchive: Codable {
             catalogURL: b.catalogURL, verified: b.verified, position: b.position,
             boxX0: b.boxX0, boxX1: b.boxX1, boxY0: b.boxY0, boxY1: b.boxY1,
             dateAdded: b.dateAdded, photoOrder: b.photo?.order,
-            spineTitle: b.spineTitle, spineAuthors: b.spineAuthors)
+            spineTitle: b.spineTitle, spineAuthors: b.spineAuthors,
+            physicalDescription: b.physicalDescription, genresText: b.genresText,
+            tableOfContents: b.tableOfContents, catalogNotes: b.catalogNotes, addedEntries: b.addedEntries,
+            recordSource: b.recordSource, oclcNumber: b.oclcNumber, callNumberLocal: b.callNumberLocal,
+            callNumberBasis: b.callNumberBasis, noLCRecord: b.noLCRecord)
     }
 
     func encoded() throws -> Data {
@@ -185,6 +200,11 @@ struct LibraryArchive: Codable {
                     b.authorHeading = r.authorHeading; b.callNumberSource = r.callNumberSource
                     b.catalogURL = r.catalogURL; b.verified = r.verified; b.dateAdded = r.dateAdded
                     b.spineTitle = r.spineTitle ?? ""; b.spineAuthors = r.spineAuthors ?? ""
+                    b.physicalDescription = r.physicalDescription ?? ""; b.genresText = r.genresText ?? ""
+                    b.tableOfContents = r.tableOfContents ?? ""; b.catalogNotes = r.catalogNotes ?? ""
+                    b.addedEntries = r.addedEntries ?? ""; b.recordSource = r.recordSource ?? ""
+                    b.oclcNumber = r.oclcNumber ?? ""; b.callNumberLocal = r.callNumberLocal ?? false
+                    b.callNumberBasis = r.callNumberBasis ?? ""; b.noLCRecord = r.noLCRecord ?? false
                     b.shelf = shelf
                     if let order = r.photoOrder { b.photo = photos[order] }
                     context.insert(b)

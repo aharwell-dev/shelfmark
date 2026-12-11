@@ -185,7 +185,8 @@ export function buildRecord(b, { now = new Date() } = {}) {
 
   if (b.lcCallNumber) {
     const { a, b: rest } = splitCallNumber(b.lcCallNumber);
-    const local = !!b.callNumberLocal || /proposed/i.test(b.callNumberSource || "");
+    // 050 _0 only for a number the Library of Congress assigned; anything else is _4.
+    const local = !!b.callNumberLocal || !/library of congress/i.test(b.callNumberSource || "");
     fields.push(field("050", " ", local ? "4" : "0", [["a", a], ["b", rest]]));
   }
 

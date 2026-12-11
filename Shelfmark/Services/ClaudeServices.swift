@@ -77,21 +77,33 @@ struct LibrarianService {
     Research order:
     1. The Library of Congress catalog (catalog.loc.gov, lccn.loc.gov). Prefer its LC call number \
        (MARC 050), subject headings (LCSH, 650/651), main entry (100) and edition (250).
-    2. WorldCat and other national or university library catalogs, including records that carry an \
-       LC call number assigned by another library.
+    2. When the Library of Congress has no record (common for exhibition catalogs, pamphlets and \
+       ephemera): Avery Architectural and Fine Arts Library's catalog (Columbia University Libraries, \
+       CLIO), WorldCat, other research library catalogs (including records that carry an LC call \
+       number assigned by another library), and the publisher's or museum's own publication list.
     3. The publisher's Cataloging-in-Publication data (often shown on publisher or Google Books pages).
     4. Open Library, Google Books and booksellers (including Amazon listings that appear in search \
        results) for ISBN, edition statement, publisher and date.
+    Report in record_source which source the description came from ("Library of Congress", \
+    "Avery Library (Columbia)", "WorldCat", "Other library", "Publisher", or "From the item"), and \
+    give the OCLC number when you find one.
 
     Identify the edition: use the publisher, series design, colors and typography described on \
     the spine to choose among editions (e.g. a Penguin Modern Classics paperback vs. the first \
     US hardcover). Give the ISBN of that edition when it can be determined.
 
-    Follow LC conventions exactly:
+    Follow RDA and Library of Congress practice exactly:
     - Call number as displayed in the LC catalog from MARC 050, e.g. "HT167.J3 1961" or \
-      "PS3545.H16 Z46 1990". Never invent one silently. If no catalog provides a call number, \
-      construct one from the LC Classification schedules and Cutter table and set \
-      call_number_source to "Proposed (LC-style)".
+      "PS3545.H16 Z46 1990". Never invent an LC call number: if no catalog provides one, leave \
+      lc_call_number empty and set call_number_source to "None" (the owner's app assigns a local \
+      number itself).
+    - physical_description as in MARC 300, e.g. "24 pages : illustrations ; 38 cm".
+    - notes: general notes as in MARC 500 (one string each); contents: the contents note as in \
+      MARC 505, with " -- " between parts.
+    - genres: Library of Congress Genre/Form Terms (LCGFT), e.g. "Exhibition catalogs".
+    - added_entries: other people and bodies responsible (MARC 700/710) in LC heading form, each \
+      with an RDA relator term, e.g. {"heading": "Byard, Paul Spencer", "relator": "author of \
+      introduction"} or {"heading": "Architectural League of New York", "relator": "issuing body"}.
     - Subject headings in LCSH form with " -- " between subdivisions, e.g. \
       "City planning -- United States". Use headings from a catalog record when one exists.
     - author_heading in LC name-authority form, e.g. "Jacobs, Jane, 1916-2006".
@@ -121,14 +133,27 @@ struct LibrarianService {
                 "lc_call_number": ["type": "string"],
                 "call_number_source": ["type": "string",
                                        "enum": ["Library of Congress", "WorldCat", "Other library catalog",
-                                                "Publisher CIP", "Open Library", "Proposed (LC-style)", "None"]],
+                                                "Publisher CIP", "Open Library", "None"]],
                 "subjects": ["type": "array", "items": ["type": "string"]],
                 "catalog_url": ["type": "string"],
+                "physical_description": ["type": "string"],
+                "notes": ["type": "array", "items": ["type": "string"]],
+                "contents": ["type": "string"],
+                "genres": ["type": "array", "items": ["type": "string"], "description": "LCGFT terms"],
+                "added_entries": ["type": "array", "items": [
+                    "type": "object",
+                    "properties": ["heading": ["type": "string"], "relator": ["type": "string"]],
+                    "required": ["heading", "relator"],
+                    "additionalProperties": false
+                ]],
+                "record_source": ["type": "string"],
+                "oclc_number": ["type": "string"],
                 "confidence": ["type": "number"]
             ],
             "required": ["found", "title", "subtitle", "authors", "author_heading", "edition", "place",
                          "publisher", "year", "isbn", "lccn", "lc_call_number", "call_number_source",
-                         "subjects", "catalog_url", "confidence"],
+                         "subjects", "catalog_url", "physical_description", "notes", "contents", "genres",
+                         "added_entries", "record_source", "oclc_number", "confidence"],
             "additionalProperties": false
         ]
     ]
@@ -197,8 +222,95 @@ struct LibrarianService {
         }
         r.subjects = i["subjects"] as? [String] ?? []
         r.catalogURL = i["catalog_url"] as? String ?? ""
+        r.physicalDescription = i["physical_description"] as? String ?? ""
+        r.notes = i["notes"] as? [String] ?? []
+        r.tableOfContents = i["contents"] as? String ?? ""
+        r.genres = i["genres"] as? [String] ?? []
+        r.addedEntries = (i["added_entries"] as? [[String: Any]] ?? []).compactMap { e -> String? in
+            let heading = (e["heading"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let relator = (e["relator"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            guard !heading.isEmpty else { return nil }
+            return AddedEntry(heading: heading, relator: relator).line
+        }
+        r.recordSource = i["record_source"] as? String ?? ""
+        r.oclcNumber = (i["oclc_number"] as? String ?? "").filter { $0.isASCII && $0.isNumber }
         r.sources = ["Claude research (web)"]
         return r
+    }
+}
+
+// MARK: - Class numbers for locally assigned call numbers
+
+/// When no Library of Congress record or book in the library shows how a subject is classed,
+/// asks Claude for the LC class number from the classification schedules.
+struct ClassNumberService {
+    struct Suggestion: Sendable {
+        let subject: String
+        let classNumber: String
+        let rationale: String
+    }
+
+    private static let tool: [String: Any] = [
+        "name": "record_class_numbers",
+        "description": "Record one LC Classification class number for each subject heading. Call this exactly once.",
+        "strict": true,
+        "input_schema": [
+            "type": "object",
+            "properties": [
+                "numbers": ["type": "array", "items": [
+                    "type": "object",
+                    "properties": [
+                        "subject": ["type": "string"],
+                        "classNumber": ["type": "string",
+                                        "description": "Class letters and number, optionally with a first cutter, e.g. NA680 or NA1123.P47"],
+                        "rationale": ["type": "string"]
+                    ],
+                    "required": ["subject", "classNumber", "rationale"],
+                    "additionalProperties": false
+                ]]
+            ],
+            "required": ["numbers"],
+            "additionalProperties": false
+        ]
+    ]
+
+    /// One suggestion per subject heading, for the book described.
+    func suggest(subjects: [String], title: String, year: String, authorHeading: String, genres: [String]) async throws -> [Suggestion] {
+        guard !subjects.isEmpty else { return [] }
+        var lines = ["Title: \(title)"]
+        if !authorHeading.isEmpty { lines.append("Main entry: \(authorHeading)") }
+        if !year.isEmpty { lines.append("Date: \(year)") }
+        if !genres.isEmpty { lines.append("Genre/form: \(genres.joined(separator: "; "))") }
+        let instructions = """
+            For each of these subject headings, give the Library of Congress Classification class number a cataloger \
+            would use if that heading were the book's main subject, from the LC Classification schedules (check the \
+            schedules or LC records for comparable works if you need to). Give class letters and number only, adding a \
+            first cutter only where the schedule calls for one for the subject itself (for example a person or a place: \
+            "NA1123.P47"). Do not add a cutter for this book's author or title, and no date.
+            """
+        let book = lines.joined(separator: "\n")
+        let list = subjects.map { "- \($0)" }.joined(separator: "\n")
+        let prompt = "A book in a private library has no Library of Congress record:\n\(book)\n\n\(instructions)\n\nSubjects:\n\(list)"
+        var messages: [[String: Any]] = [["role": "user", "content": prompt]]
+        for _ in 0..<3 {
+            let body: [String: Any] = [
+                "model": AppSettings.model, "max_tokens": 8000, "output_config": ["effort": "low"],
+                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 4], Self.tool],
+                "tool_choice": ["type": "auto"], "messages": messages
+            ]
+            let response = try await ClaudeClient().send(body, timeout: 300)
+            let content = response["content"] as? [[String: Any]] ?? []
+            if let call = content.first(where: { $0["type"] as? String == "tool_use" && $0["name"] as? String == "record_class_numbers" }),
+               let input = call["input"] as? [String: Any] {
+                return (input["numbers"] as? [[String: Any]] ?? []).map {
+                    Suggestion(subject: $0["subject"] as? String ?? "", classNumber: $0["classNumber"] as? String ?? "",
+                               rationale: $0["rationale"] as? String ?? "")
+                }
+            }
+            guard response["stop_reason"] as? String == "pause_turn" else { return [] }
+            messages = [messages[0], ["role": "assistant", "content": content]]
+        }
+        return []
     }
 }
 

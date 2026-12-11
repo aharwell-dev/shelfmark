@@ -26,6 +26,8 @@ struct SettingsView: View {
     @State private var backupStatus: String?
     @State private var backingUp = false
     @State private var message: String?
+    @State private var recordsURL: URL?
+    @State private var exportingRecords = false
 
     var body: some View {
         NavigationStack {
@@ -117,10 +119,25 @@ struct SettingsView: View {
                     Button { pickingFolder = false; showImporter = true } label: {
                         Label("Import a library file", systemImage: "square.and.arrow.down")
                     }
+                    Button { exportRecords(.mrc) } label: {
+                        Label("Export MARC records (.mrc)", systemImage: "books.vertical")
+                    }
+                    .disabled(exportingRecords)
+                    Button { exportRecords(.marcxml) } label: {
+                        Label("Export MARCXML", systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
+                    .disabled(exportingRecords)
+                    Button { exportRecords(.mods) } label: {
+                        Label("Export MODS", systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
+                    .disabled(exportingRecords)
+                    if let recordsURL {
+                        ShareLink(item: recordsURL) { Label("Share \(recordsURL.lastPathComponent)", systemImage: "doc.text") }
+                    }
                 } header: {
                     Text("Library file")
                 } footer: {
-                    Text("A library file holds everything: bookcases, shelves, shelf photos and every catalog record. Use it to move your library to another iPhone or keep a copy.")
+                    Text("A library file holds everything: bookcases, shelves, shelf photos and every catalog record. Use it to move your library to another iPhone or keep a copy. MARC, MARCXML and MODS files hold the catalog records only, for library software such as Zotero or a library system.")
                 }
 
                 Section {
@@ -198,6 +215,22 @@ struct SettingsView: View {
         }
     }
 
+    /// Writes every book's record as MARC (ISO 2709), MARCXML or MODS, then offers it to share.
+    @MainActor private func exportRecords(_ format: MARCExport.Format) {
+        // Records use each book's uid as their control number (001).
+        var assigned = false
+        for b in books where b.uid.isEmpty { b.uid = UUID().uuidString; assigned = true }
+        if assigned { try? context.save() }
+        let snapshots = books.map(BookSnapshot.init)
+        exportingRecords = true
+        recordsURL = nil
+        Task {
+            let url = await offMain { MARCExport.write(snapshots, format: format) }
+            exportingRecords = false
+            if let url { recordsURL = url } else { message = "Export failed." }
+        }
+    }
+
     private func recatalog() async {
         recataloging = true
         defer { recataloging = false }
@@ -208,8 +241,12 @@ struct SettingsView: View {
                                   authors: book.authorsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) },
                                   publisher: book.publisher, spineText: book.spineText,
                                   designNotes: book.graphicNotes, isbn: book.isbn)
-            if let r = await service.lookup(clues, deep: AppSettings.deepCatalogSearch) { apply(r, to: book) }
-            else { book.catalogStatus = .notFound }
+            if let r = await service.lookup(clues, deep: AppSettings.deepCatalogSearch) {
+                // A locally assigned call number is kept; "Look up again" on the book asks before replacing it.
+                apply(r, to: book, keepingCallNumber: book.callNumberLocal)
+            } else if !book.callNumberLocal && !book.noLCRecord {
+                book.catalogStatus = .notFound
+            }
             recatalogProgress += 1
             try? context.save()
         }
@@ -349,16 +386,22 @@ enum CatalogExport {
     static func csv(_ books: [Book]) -> URL? {
         let header = ["Address", "Title", "Subtitle", "Authors", "Main Entry", "Edition", "Place", "Publisher", "Year",
                       "LC Call Number", "LC Class", "Call Number Source", "ISBN", "LCCN", "Subjects",
-                      "Bookcase", "Room", "Shelf", "Position", "Catalog Status", "Confirmed", "Notes"]
+                      "Bookcase", "Room", "Shelf", "Position", "Catalog Status", "Confirmed", "Notes",
+                      "Description", "Genres", "Contents", "Catalog Notes", "Other Names", "Record Source", "OCLC Number",
+                      "Call Number Assigned Locally", "Call Number Basis", "No LC Record"]
         func esc(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         let sorted = books.sorted { LCCallNumber.sortKey($0.lcCallNumber) < LCCallNumber.sortKey($1.lcCallNumber) }
         var lines = [header.map(esc).joined(separator: ",")]
         for b in sorted {
-            lines.append([b.address, b.title, b.subtitle, b.authorsText, b.authorHeading, b.edition,
-                          b.publicationPlace, b.publisher, b.year, b.lcCallNumber, b.lcClass, b.callNumberSource,
-                          b.isbn, b.lccn, b.subjectsText, b.shelf?.bookcase?.name ?? "", b.shelf?.bookcase?.roomName ?? "",
-                          "\(b.shelf?.number ?? 0)", "\(b.position)", b.catalogStatusRaw, b.verified ? "yes" : "no", b.notes]
-                .map(esc).joined(separator: ","))
+            var row: [String] = [b.address, b.title, b.subtitle, b.authorsText, b.authorHeading, b.edition,
+                                 b.publicationPlace, b.publisher, b.year, b.lcCallNumber, b.lcClass, b.callNumberSource,
+                                 b.isbn, b.lccn, b.subjectsText, b.shelf?.bookcase?.name ?? "", b.shelf?.bookcase?.roomName ?? "",
+                                 "\(b.shelf?.number ?? 0)", "\(b.position)", b.catalogStatusRaw, b.verified ? "yes" : "no", b.notes]
+            let local: String = b.callNumberLocal ? "yes" : "no"
+            let noLC: String = b.noLCRecord ? "yes" : "no"
+            row += [b.physicalDescription, b.genresText, b.tableOfContents, b.catalogNotes, b.addedEntries,
+                    b.recordSource, b.oclcNumber, local, b.callNumberBasis, noLC]
+            lines.append(row.map(esc).joined(separator: ","))
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Shelfmark-catalog.csv")
         do { try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8); return url }

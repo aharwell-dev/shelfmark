@@ -123,7 +123,7 @@ test("MARC record for an exhibition catalog", () => {
 test("ISO 2709 output parses, with byte lengths for UTF-8", () => {
   const accented = { ...sample, uid: "two", title: "Città e architettura", authorHeading: "Gregotti, Vittorio, 1927-2020",
     addedEntries: "Müller-Šćepanović, Zoë — photographer", publicationPlace: "Milano", publisher: "Electa", year: "1991",
-    recordSource: "Library of Congress", callNumberLocal: false, lcCallNumber: "NA1118 .G74 1991", oclcNumber: "ocm12345678" };
+    recordSource: "Library of Congress", callNumberLocal: false, callNumberSource: "Library of Congress", lcCallNumber: "NA1118 .G74 1991", oclcNumber: "ocm12345678" };
   const bytes = toISO2709([buildRecord(sample, { now }), buildRecord(accented, { now })]);
   const [a, b] = readISO2709(bytes);
   assert.equal(a.fields.find((f) => f.tag === "001").value, sample.uid);

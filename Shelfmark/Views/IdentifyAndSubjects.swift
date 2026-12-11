@@ -211,15 +211,19 @@ struct CatalogRecordSummary: View {
 // MARK: - Subjects
 
 /// Every book in the collection carrying a subject heading. Books whose headings share the
-/// same main heading (before " -- ") are listed separately as related.
+/// same main heading (before " -- ") are listed separately as related. With `genre`, lists the
+/// books carrying a genre/form term instead.
 struct SubjectBooksView: View {
     let heading: String
+    var genre = false
     @Query private var books: [Book]
 
     var body: some View {
-        let exact = books.filter { $0.subjects.contains { $0.caseInsensitiveCompare(heading) == .orderedSame } }
+        let exact = books.filter { b in
+            (genre ? b.genres : b.subjects).contains { $0.caseInsensitiveCompare(heading) == .orderedSame }
+        }
         let main = LCSH.main(heading)
-        let related = books.filter { b in
+        let related = genre ? [] : books.filter { b in
             !exact.contains(b) && b.subjects.contains { LCSH.main($0).caseInsensitiveCompare(main) == .orderedSame }
         }
         List {
@@ -250,33 +254,57 @@ struct SubjectBooksView: View {
     }
 }
 
-/// All subject headings in the collection with counts, grouped by main heading.
+/// All subject headings in the collection with counts, then genre/form terms in their own section.
 struct SubjectIndexView: View {
     @Query private var books: [Book]
     @State private var filter = ""
 
     var body: some View {
         var counts: [String: Int] = [:]
-        for b in books { for s in b.subjects { counts[s, default: 0] += 1 } }
-        let headings = counts.keys
-            .filter { filter.isEmpty || $0.localizedStandardContains(filter) }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        return List(headings, id: \.self) { h in
-            NavigationLink { SubjectBooksView(heading: h) } label: {
-                HStack {
-                    Text(h).font(.subheadline)
-                    Spacer()
-                    Text("\(counts[h] ?? 0)").font(Theme.mono(12)).foregroundStyle(Theme.inkMuted)
+        var genreCounts: [String: Int] = [:]
+        for b in books {
+            for s in b.subjects { counts[s, default: 0] += 1 }
+            for g in b.genres { genreCounts[g, default: 0] += 1 }
+        }
+        let headings = matching(counts)
+        let genres = matching(genreCounts)
+        return List {
+            Section {
+                ForEach(headings, id: \.self) { h in
+                    NavigationLink { SubjectBooksView(heading: h) } label: { row(h, counts[h] ?? 0) }
+                }
+            } header: {
+                if !genres.isEmpty { Text("Subjects") }
+            }
+            if !genres.isEmpty {
+                Section("Genre and form") {
+                    ForEach(genres, id: \.self) { g in
+                        NavigationLink { SubjectBooksView(heading: g, genre: true) } label: { row(g, genreCounts[g] ?? 0) }
+                    }
                 }
             }
         }
         .searchable(text: $filter, prompt: "Filter subjects")
         .navigationTitle("Subjects")
         .overlay {
-            if counts.isEmpty {
+            if counts.isEmpty && genreCounts.isEmpty {
                 ContentUnavailableView("No subject headings yet", systemImage: "tag",
                                        description: Text("Subject headings appear as books are matched to Library of Congress records."))
             }
+        }
+    }
+
+    private func matching(_ counts: [String: Int]) -> [String] {
+        counts.keys
+            .filter { filter.isEmpty || $0.localizedStandardContains(filter) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private func row(_ heading: String, _ count: Int) -> some View {
+        HStack {
+            Text(heading).font(.subheadline)
+            Spacer()
+            Text("\(count)").font(Theme.mono(12)).foregroundStyle(Theme.inkMuted)
         }
     }
 }

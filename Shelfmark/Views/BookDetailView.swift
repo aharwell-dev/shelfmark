@@ -10,6 +10,9 @@ struct BookDetailView: View {
     @State private var identifying = false
     @State private var lookingUp: String?
     @State private var confirmDelete = false
+    @State private var accepting = false
+    /// A Library of Congress record found for a book whose call number was assigned locally.
+    @State private var pendingLC: CatalogRecord?
 
     var body: some View {
         ScrollView {
@@ -18,7 +21,7 @@ struct BookDetailView: View {
 
                 if let problem = CatalogCheck.problem(book) {
                     mismatchPrompt(problem)
-                } else if book.isUnidentified || book.catalogStatus == .notFound {
+                } else if book.isUnidentified || (book.catalogStatus == .notFound && !book.noLCRecord && !book.callNumberLocal) {
                     identifyPrompt
                 }
 
@@ -39,6 +42,17 @@ struct BookDetailView: View {
                 }
 
                 CatalogCard(book: book)
+
+                if canAccept {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button { accepting = true } label: {
+                            Label("Accept — no LC record exists", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(SignalButtonStyle(filled: false))
+                        Text("Confirms this record as it is and gives the book a call number assigned locally.")
+                            .font(.caption).foregroundStyle(Theme.inkMuted)
+                    }
+                }
 
                 if !book.spineText.isEmpty || !book.graphicNotes.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -62,6 +76,20 @@ struct BookDetailView: View {
                         .buttonStyle(SignalButtonStyle(filled: false))
                     }
                     .disabled(lookingUp != nil || book.title.isEmpty)
+                    .confirmationDialog("The Library of Congress now has a record: \(pendingLC?.lcCallNumber ?? ""). Replace your locally assigned number?",
+                                        isPresented: Binding(get: { pendingLC != nil }, set: { if !$0 { pendingLC = nil } }),
+                                        titleVisibility: .visible) {
+                        Button("Replace") {
+                            if let r = pendingLC { apply(r, to: book) }
+                            pendingLC = nil
+                            try? context.save()
+                        }
+                        Button("Keep my number") {
+                            if let r = pendingLC { apply(r, to: book, keepingCallNumber: true) }
+                            pendingLC = nil
+                            try? context.save()
+                        }
+                    }
                     if lookingUp == "deep" {
                         Text("Claude is searching library catalogs and publisher records. This can take a minute.")
                             .font(.caption).foregroundStyle(Theme.inkMuted)
@@ -78,6 +106,7 @@ struct BookDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Edit") { editing = true } }
         .sheet(isPresented: $editing) { BookEditor(book: book) }
+        .sheet(isPresented: $accepting) { AssignCallNumberView(book: book, acceptMode: true) }
         .sheet(isPresented: $identifying) {
             IdentifyBookView(initialTitle: book.title, initialAuthors: book.authorsText,
                              spineText: book.spineText, designNotes: book.graphicNotes) { record, clues in
@@ -117,6 +146,13 @@ struct BookDetailView: View {
                 Text(book.addressDescription).font(.footnote).foregroundStyle(Theme.inkMuted)
             }
         }
+    }
+
+    /// "Accept — no LC record exists" is offered for an identified book without an LC call number.
+    private var canAccept: Bool {
+        !book.title.isEmpty && book.catalogStatus != .pending
+            && (book.lcCallNumber.isEmpty || book.callNumberSource != "Library of Congress")
+            && !book.noLCRecord && !book.callNumberLocal
     }
 
     private var identifyPrompt: some View {
@@ -167,7 +203,18 @@ struct BookDetailView: View {
                               publisher: book.publisher, spineText: book.spineText,
                               designNotes: book.graphicNotes, isbn: book.isbn)
         if let record = await CatalogService().lookup(clues, deep: deep) {
-            apply(record, to: book)
+            if book.callNumberLocal {
+                let fromLC = record.hasAuthoritativeCallNumber && record.callNumberSource == "Library of Congress"
+                if fromLC && LCCallNumber.normalize(record.lcCallNumber) != book.lcCallNumber {
+                    // Ask before replacing a number the owner assigned.
+                    apply(record, to: book, keepingCallNumber: true)
+                    pendingLC = record
+                } else {
+                    apply(record, to: book, keepingCallNumber: !fromLC)
+                }
+            } else {
+                apply(record, to: book)
+            }
         } else if book.lcCallNumber.isEmpty {
             book.catalogStatus = .notFound
         }
@@ -180,6 +227,7 @@ struct BookDetailView: View {
 /// numbered subject headings, each of which opens every book in the collection under it.
 private struct CatalogCard: View {
     let book: Book
+    @State private var showingMARC = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -196,6 +244,11 @@ private struct CatalogCard: View {
                         ForEach(LCCallNumber.labelLines(book.lcCallNumber), id: \.self) { line in
                             Text(line).font(Theme.mono(18, weight: .bold)).foregroundStyle(Theme.signal)
                         }
+                        if let label = callNumberLabel {
+                            Text(label).font(Theme.mono(9, weight: .bold)).foregroundStyle(Theme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
+                        }
                     }
                 }
                 .frame(minWidth: 70, alignment: .leading)
@@ -207,7 +260,11 @@ private struct CatalogCard: View {
                 }
                 .textSelection(.enabled)
             }
-            if !book.callNumberSource.isEmpty {
+            if book.callNumberLocal {
+                if !book.callNumberBasis.isEmpty {
+                    Text(book.callNumberBasis).font(.caption).foregroundStyle(Theme.inkMuted)
+                }
+            } else if !book.callNumberSource.isEmpty && book.callNumberSource != "Library of Congress" {
                 Text("Call number: \(book.callNumberSource)")
                     .font(.caption).foregroundStyle(book.callNumberSource.contains("Proposed") ? .yellow : Theme.inkMuted)
             }
@@ -215,7 +272,13 @@ private struct CatalogCard: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
                 row("ISBN", book.isbn)
                 row("LCCN", book.lccn)
-                row("Sources", book.catalogSource)
+                row("OCLC", book.oclcNumber)
+                row("Source", book.recordSource)
+                row("Found via", book.catalogSource)
+                row("Description", book.physicalDescription)
+                row("Notes", book.catalogNoteLines.joined(separator: "\n"))
+                row("Contents", book.tableOfContents)
+                row("Other names", otherNames)
             }
             if let url = URL(string: book.catalogURL), !book.catalogURL.isEmpty {
                 Link(destination: url) { Label("View source record", systemImage: "arrow.up.right.square").font(.caption) }
@@ -238,10 +301,42 @@ private struct CatalogCard: View {
                     }
                 }
             }
+            if !book.genres.isEmpty {
+                SectionLabel(text: "Genre")
+                FlowLayout(spacing: 6) {
+                    ForEach(book.genres, id: \.self) { g in
+                        NavigationLink {
+                            SubjectBooksView(heading: g, genre: true)
+                        } label: {
+                            Text(g).font(.caption).foregroundStyle(Theme.signal)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Theme.signalSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Button { showingMARC = true } label: {
+                Label("MARC view", systemImage: "curlybraces").font(.caption)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.inkMuted)
         }
         .padding(16)
         .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line))
+        .sheet(isPresented: $showingMARC) { MARCRecordView(book: book) }
+    }
+
+    /// "LC" or "Assigned locally", under the call number.
+    private var callNumberLabel: String? {
+        if book.callNumberLocal { return "Assigned locally" }
+        return book.callNumberSource == "Library of Congress" ? "LC" : nil
+    }
+
+    /// Added entries as "Heading, relator", one per line.
+    private var otherNames: String {
+        book.addedEntryLines.map { $0.relator.isEmpty ? $0.heading : "\($0.heading), \($0.relator)" }.joined(separator: "\n")
     }
 
     /// "Title : subtitle / Authors." in ISBD order.
@@ -298,6 +393,8 @@ private struct SpineCrop: View {
 struct BookEditor: View {
     @Bindable var book: Book
     @Environment(\.dismiss) private var dismiss
+    @State private var assigning = false
+    @State private var moreDetail = false
 
     var body: some View {
         NavigationStack {
@@ -313,19 +410,37 @@ struct BookEditor: View {
                     TextField("Place of publication", text: $book.publicationPlace)
                     TextField("Publisher", text: $book.publisher)
                     TextField("Year", text: $book.year)
+                    TextField("Description, e.g. 24 pages : illustrations ; 38 cm", text: $book.physicalDescription)
                 }
                 Section("Catalog") {
                     TextField("LC call number", text: $book.lcCallNumber).font(Theme.mono(15))
                         .textInputAutocapitalization(.characters)
+                    Toggle("Assigned locally", isOn: $book.callNumberLocal)
+                    Button("Assign call number") { assigning = true }
                     TextField("ISBN", text: $book.isbn)
                     TextField("LCCN", text: $book.lccn)
                     TextField("Subjects (separate with |, subdivisions with --)", text: $book.subjectsText, axis: .vertical)
+                    TextField("Genre (separate with |)", text: $book.genresText, axis: .vertical)
                 }
-                Section("Notes") {
+                Section {
+                    DisclosureGroup("More cataloging detail", isExpanded: $moreDetail) {
+                        TextField("Other names and roles, one per line: Heading — role", text: $book.addedEntries, axis: .vertical)
+                            .lineLimit(2...8)
+                        TextField("Catalog notes, one per line", text: $book.catalogNotes, axis: .vertical)
+                            .lineLimit(2...8)
+                        TextField("Contents", text: $book.tableOfContents, axis: .vertical)
+                            .lineLimit(2...8)
+                        TextField("Record source, e.g. Avery Library (Columbia)", text: $book.recordSource)
+                        TextField("OCLC number", text: $book.oclcNumber)
+                            .keyboardType(.numberPad)
+                    }
+                }
+                Section("Your notes") {
                     TextField("Condition, provenance, loans…", text: $book.notes, axis: .vertical)
                 }
             }
             .navigationTitle("Edit book")
+            .sheet(isPresented: $assigning) { AssignCallNumberView(book: book) }
             .toolbar {
                 Button("Done") {
                     // Keep hand-entered data in the same LC form as everything else.
@@ -334,11 +449,199 @@ struct BookEditor: View {
                     book.lcClass = LCCallNumber.classLetters(book.lcCallNumber)
                     book.subjectsText = LCSH.normalize(book.subjectsText.split(separator: "|").map(String.init))
                         .joined(separator: " | ")
+                    book.genresText = MARCText.splitList(book.genresText)
+                        .map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }
+                        .joined(separator: " | ")
+                    book.addedEntries = AddedEntry.normalize(book.addedEntries)
+                    book.catalogNotes = MARCText.splitLines(book.catalogNotes).joined(separator: "\n")
+                    book.tableOfContents = MARCText.trim(book.tableOfContents)
+                    book.physicalDescription = MARCText.trim(book.physicalDescription)
+                    book.recordSource = MARCText.trim(book.recordSource)
+                    book.oclcNumber = book.oclcNumber.filter { $0.isASCII && $0.isNumber }
+                    if book.callNumberLocal && !book.lcCallNumber.isEmpty {
+                        book.callNumberSource = "Assigned locally"
+                    } else if !book.callNumberLocal && book.callNumberSource == "Assigned locally" {
+                        book.callNumberSource = "Entered by hand"
+                        book.callNumberBasis = ""
+                    }
                     if !original.isEmpty && book.callNumberSource.isEmpty { book.callNumberSource = "Entered by hand" }
                     if !book.lcCallNumber.isEmpty { book.catalogStatus = .matched }
                     dismiss()
                 }
             }
+        }
+    }
+}
+
+/// Gives a book a call number assigned locally, the way a cataloger would when the Library of
+/// Congress has no record: one option per subject heading, each numbered from how LC (and the
+/// owner's own library) classes books on that subject, with the book's neighbors on the shelf.
+struct AssignCallNumberView: View {
+    @Bindable var book: Book
+    /// Opened from "Accept — no LC record exists": confirming also records that there is no LC record.
+    var acceptMode = false
+    @Query private var library: [Book]
+    @Environment(\.modelContext) private var context
+    @Environment(\.dismiss) private var dismiss
+    @State private var options: [CallNumberOption] = []
+    @State private var selected: Int?
+    @State private var number = ""
+    @State private var loading = true
+    @State private var started = false
+    @State private var snapshots: [BookSnapshot] = []
+    @State private var uid = ""
+
+    private var chosen: CallNumberOption? { options.first { $0.id == selected } }
+    private var normalized: String { LCCallNumber.normalize(number) }
+
+    /// How the number in the field was reached; editing it makes it "Entered by hand".
+    private var basis: String {
+        if let o = chosen, !o.number.isEmpty, normalized == o.number { return o.basis }
+        return normalized.isEmpty ? "" : "Entered by hand"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if options.isEmpty && !loading {
+                        Text("There are no subject headings or main entry to classify by. Type a call number below.")
+                            .font(.footnote).foregroundStyle(Theme.inkMuted)
+                    }
+                    ForEach(options) { o in
+                        Button { select(o) } label: { optionRow(o) }
+                            .buttonStyle(.plain)
+                    }
+                    if loading {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Looking for Library of Congress precedent…").font(.footnote).foregroundStyle(Theme.inkMuted)
+                        }
+                    }
+                } header: {
+                    Text("Main subject")
+                }
+
+                if !normalized.isEmpty {
+                    Section("Shelf neighbors") {
+                        Text(CallNumberAssigner.neighborText(normalized, uid: uid, library: snapshots))
+                            .font(.footnote)
+                    }
+                }
+
+                Section {
+                    TextField("Call number", text: $number)
+                        .font(Theme.mono(17, weight: .bold))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Call number")
+                } footer: {
+                    if !basis.isEmpty { Text(basis) }
+                }
+            }
+            .navigationTitle("Assign call number")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Confirm") { confirm() }
+                        .disabled(normalized.isEmpty)
+                }
+            }
+            .task { await load() }
+        }
+    }
+
+    private func optionRow(_ o: CallNumberOption) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: selected == o.id ? "largecircle.fill.circle" : "circle")
+                .foregroundStyle(selected == o.id ? Theme.signal : Theme.inkMuted)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(o.heading).font(.callout.italic()).foregroundStyle(Theme.ink).multilineTextAlignment(.leading)
+                HStack(spacing: 8) {
+                    Text("→ \(o.number.isEmpty ? "—" : o.number)").font(Theme.mono(13, weight: .bold)).foregroundStyle(Theme.signal)
+                    Text(o.short).font(.caption).foregroundStyle(Theme.inkMuted)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    @MainActor private func select(_ o: CallNumberOption) {
+        selected = o.id
+        if !o.number.isEmpty { number = o.number }
+    }
+
+    /// Snapshots the library, lists the options at once, then fills in their numbers.
+    @MainActor private func load() async {
+        guard !started else { return }
+        started = true
+        if book.uid.isEmpty { book.uid = UUID().uuidString }
+        let me = BookSnapshot(book)
+        let lib = library.map(BookSnapshot.init)
+        uid = me.uid
+        snapshots = lib
+        let headings = CallNumberAssigner.optionHeadings(me)
+        options = headings.enumerated().map { item in
+            CallNumberOption(id: item.offset, heading: item.element,
+                             mainHeading: CallNumberAssigner.mainHeading(item.element), short: "searching…")
+        }
+        if !headings.isEmpty {
+            selected = CallNumberAssigner.proposedIndex(headings, title: me.title, subtitle: me.subtitle)
+        }
+        let result = await CallNumberAssigner.run(book: me, library: lib)
+        options = result
+        loading = false
+        if number.isEmpty, let o = chosen { number = o.number }
+    }
+
+    @MainActor private func confirm() {
+        let n = normalized
+        guard !n.isEmpty else { return }
+        let how = basis
+        book.lcCallNumber = n
+        book.lcClass = LCCallNumber.classLetters(n)
+        book.callNumberLocal = true
+        book.callNumberSource = "Assigned locally"
+        book.callNumberBasis = how
+        // The chosen subject becomes the first (main) subject.
+        var subjects = book.subjects
+        if let o = chosen, let k = subjects.firstIndex(of: o.heading), k > 0 {
+            let main = subjects.remove(at: k)
+            subjects.insert(main, at: 0)
+            book.subjectsText = subjects.joined(separator: " | ")
+        }
+        book.verified = true
+        if acceptMode {
+            book.noLCRecord = true
+            book.catalogStatus = .matched
+        }
+        if book.recordSource.isEmpty { book.recordSource = "From the item" }
+        try? context.save()
+        dismiss()
+    }
+}
+
+/// The book's generated MARC record in tagged form.
+struct MARCRecordView: View {
+    let book: Book
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(MARCExport.text(MARCExport.record(BookSnapshot(book))))
+                    .font(Theme.mono(12, weight: .regular))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .background(Theme.ground)
+            .navigationTitle("MARC record")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
     }
 }

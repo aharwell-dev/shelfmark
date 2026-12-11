@@ -5,9 +5,9 @@ import Foundation
 @MainActor
 enum CatalogCheck {
     /// Why a book looks mismatched, or nil if its record agrees with its spine. Books the owner has
-    /// confirmed or identified are trusted and never flagged.
+    /// confirmed or identified, or accepted as having no LC record, are trusted and never flagged.
     static func problem(_ b: Book) -> String? {
-        guard !b.verified, !b.title.isEmpty, b.catalogStatus != .pending else { return nil }
+        guard !b.verified, !b.noLCRecord, !b.title.isEmpty, b.catalogStatus != .pending else { return nil }
         let record = b.title + " " + b.subtitle
         if !b.spineTitle.isEmpty {
             let titleOK = TextMatch.score(b.spineTitle, record) >= 0.5 || TextMatch.score(b.title, b.spineTitle) >= 0.5
