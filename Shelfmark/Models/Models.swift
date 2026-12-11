@@ -211,6 +211,10 @@ final class Book {
     var catalogURL: String = ""
     /// Set when the user confirms the identification in review mode.
     var verified: Bool = false
+    /// The title and authors as originally read from the spine, before any catalog lookup.
+    /// Used to check that the catalog record is really this book.
+    var spineTitle: String = ""
+    var spineAuthors: String = ""
 
     // Location
     var position: Int

@@ -423,6 +423,8 @@ final class ScanPipeline {
                                 spineText: r.spineText, graphicNotes: r.graphicNotes,
                                 colorHex: draft.colorHex, accentColorHex: r.accentColor,
                                 confidence: r.confidence, box: draft.box, position: 0)
+                book.spineTitle = r.title
+                book.spineAuthors = r.authors.joined(separator: ", ")
                 if let c = draft.catalog { apply(c, to: book) }
                 else { book.catalogStatus = r.title.isEmpty ? .pending : .notFound }
                 if book.publisher.isEmpty { book.publisher = r.publisher }
@@ -437,6 +439,14 @@ final class ScanPipeline {
         shelf.renumberBooks()
         try? context.save()
     }
+}
+
+/// Removes every catalog field, so a new identification can't inherit anything from an old one.
+func clearCatalogFields(_ book: Book) {
+    book.title = ""; book.subtitle = ""; book.authorsText = ""; book.authorHeading = ""
+    book.publisher = ""; book.edition = ""; book.publicationPlace = ""; book.year = ""
+    book.isbn = ""; book.lccn = ""; book.lcCallNumber = ""; book.lcClass = ""; book.callNumberSource = ""
+    book.subjectsText = ""; book.catalogSource = ""; book.catalogURL = ""
 }
 
 func apply(_ c: CatalogRecord, to book: Book) {

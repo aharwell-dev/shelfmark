@@ -41,6 +41,22 @@ struct CatalogRecord: Sendable {
         lccn = lccn.replacingOccurrences(of: " ", with: "")
     }
 
+    /// Takes the Library of Congress's data for this same (already verified) book: its call number,
+    /// subject headings, main entry and LCCN, and its transcription of the title.
+    mutating func adoptLibraryOfCongress(_ lc: CatalogRecord) {
+        if !lc.title.isEmpty { title = lc.title; subtitle = lc.subtitle }
+        if !lc.lcCallNumber.isEmpty { lcCallNumber = lc.lcCallNumber; callNumberSource = "Library of Congress" }
+        if !lc.subjects.isEmpty { subjects = lc.subjects }
+        if !lc.authorHeading.isEmpty { authorHeading = lc.authorHeading }
+        if !lc.lccn.isEmpty { lccn = lc.lccn }
+        if !lc.catalogURL.isEmpty { catalogURL = lc.catalogURL }
+        if edition.isEmpty { edition = lc.edition }
+        if place.isEmpty { place = lc.place }
+        if publisher.isEmpty { publisher = lc.publisher }
+        if year.isEmpty { year = lc.year }
+        if !sources.contains("Library of Congress") { sources.append("Library of Congress") }
+    }
+
     /// Fills empty fields from another record without overwriting what is already known.
     mutating func fillGaps(from o: CatalogRecord) {
         if title.isEmpty { title = o.title }
@@ -93,102 +109,110 @@ struct CatalogService {
         await lookup(BookClues(title: title, authors: authors, publisher: publisherHint), deep: AppSettings.deepCatalogSearch)
     }
 
+    /// Finds the catalog record for a book in a fixed order, so a record for a different book can
+    /// never slip in:
+    ///
+    /// 1. Identify the book. Candidate editions come from Google Books and Open Library (or from
+    ///    Claude research when neither finds it); only candidates whose title and author both match
+    ///    what was read or typed are kept. The best of them fixes the book's identity.
+    /// 2. Get Library of Congress data last, for exactly that book: by ISBN, LCCN, then title and
+    ///    author. Every LC record must match the identified title and author before its call number,
+    ///    subject headings or main entry are used.
+    /// 3. Verify the finished record against the original clues once more.
+    ///
+    /// With no title (repairing a record from its spine), the spine text itself is searched, and a
+    /// candidate must have its title printed on the spine.
     func lookup(_ clues: BookClues, deep: Bool) async -> CatalogRecord? {
-        let title = clues.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty || !clues.isbn.isEmpty else { return nil }
-        let author = clues.authors.first ?? ""
-
-        // 1. Candidate editions.
-        async let gb = googleBooks(title: title, author: author, isbn: clues.isbn)
-        async let ol = openLibrarySearch(title: title, author: author)
-        var candidates = (await gb) + (await ol)
-        candidates.sort { score($0, clues) > score($1, clues) }
-        candidates = candidates.filter { score($0, clues) > 0.45 || (!clues.isbn.isEmpty && $0.isbn == clues.isbn && isbnTrusted($0, clues)) }
-
-        // An ISBN that matched none of the books with this title is stale; don't let it steer later steps.
         var clues = clues
+        clues.title = clues.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = clues.title
+        let spineMode = title.isEmpty && !clues.spineText.trimmingCharacters(in: .whitespaces).isEmpty
+        guard !title.isEmpty || !clues.isbn.isEmpty || spineMode else { return nil }
+        let author = clues.authors.first ?? ""
+        let freeText = spineMode ? MatchCheck.searchText(fromSpine: clues.spineText) : nil
+        let isbnHint = clues.isbn
+
+        // 1. Identify the book: title and author must both match.
+        async let gb = googleBooks(title: title, author: author, isbn: isbnHint, freeText: freeText)
+        async let ol = openLibrarySearch(title: title, author: author, freeText: freeText)
+        var candidates = ((await gb) + (await ol)).filter { MatchCheck.verifies($0, clues) }
+        candidates.sort { score($0, clues) > score($1, clues) }
+        // An ISBN that belongs to none of the matching books is stale (left from a wrong match).
         if !title.isEmpty, !clues.isbn.isEmpty, !candidates.contains(where: { $0.isbn == clues.isbn }) { clues.isbn = "" }
 
-        var record = candidates.first ?? CatalogRecord()
-        let isbns = ([clues.isbn] + candidates.prefix(3).map(\.isbn)).filter { !$0.isEmpty }
-        let lccns = candidates.prefix(3).map(\.lccn).filter { !$0.isEmpty }
+        var identity = candidates.first
+        var researched: CatalogRecord?
+        if identity == nil, deep, let r = try? await LibrarianService().research(clues, partial: CatalogRecord()),
+           MatchCheck.verifies(r, clues) {
+            identity = r
+            researched = r
+        }
+        guard var record = identity else { return nil }
 
-        // 2. The LC catalog.
+        // From here on, everything must match this identified book.
+        let anchor = BookClues(title: record.title, authors: record.authors.isEmpty ? clues.authors : record.authors,
+                               publisher: record.publisher, isbn: record.isbn)
+        let sameBook = candidates.filter { MatchCheck.verifies($0, anchor) }
+        let isbns = ([record.isbn] + sameBook.prefix(4).map(\.isbn)).filter { !$0.isEmpty }.uniqued()
+        let lccns = ([record.lccn] + sameBook.prefix(4).map(\.lccn)).filter { !$0.isEmpty }.uniqued()
+
+        // 2. Library of Congress data, last, for exactly this book.
         var lc: CatalogRecord?
-        for lccn in lccns where lc == nil { lc = await lcByLCCN(lccn, clues: clues) }
-        for isbn in isbns.prefix(3) where lc == nil { lc = await lcSRU(query: "bath.isbn=\(isbn)", clues: clues) }
-        if lc == nil, !title.isEmpty {
-            let t = title.replacingOccurrences(of: "\"", with: "")
-            var q = "dc.title=\"\(t)\""
-            if let surname = author.split(separator: " ").last { q += " and dc.creator=\"\(surname)\"" }
-            lc = await lcSRU(query: q, clues: clues)
+        for isbn in isbns.prefix(3) where lc == nil { lc = await lcSRU(query: "bath.isbn=\(isbn)", anchor: anchor) }
+        for lccn in lccns.prefix(3) where lc == nil { lc = await lcByLCCN(lccn, anchor: anchor) }
+        if lc == nil {
+            var q = "dc.title=\"\(anchor.title.replacingOccurrences(of: "\"", with: ""))\""
+            if let a = anchor.authors.first { q += " and dc.creator=\"\(MatchCheck.surname(a))\"" }
+            lc = await lcSRU(query: q, anchor: anchor)
         }
-        if var lc {
-            lc.fillGaps(from: record)
-            record = lc
-        }
+        if let lc { record.adoptLibraryOfCongress(lc) }
 
-        // 3. Open Library edition records and loc.gov search.
-        if record.lcCallNumber.isEmpty {
+        if !record.hasAuthoritativeCallNumber {
             for isbn in isbns.prefix(3) where record.lcCallNumber.isEmpty {
-                if let ed = await openLibraryEdition(isbn: isbn), title.isEmpty || TextMatch.score(title, ed.title + " " + ed.subtitle) >= 0.3 {
-                    record.fillGaps(from: ed)
-                }
+                if let ed = await openLibraryEdition(isbn: isbn), MatchCheck.verifies(ed, anchor) { record.fillGaps(from: ed) }
             }
         }
-        if record.lcCallNumber.isEmpty, !title.isEmpty, let loc = await locSearch(title: title, author: author) {
-            record.fillGaps(from: loc)
+        if record.lcCallNumber.isEmpty, let loc = await locSearch(anchor: anchor) { record.fillGaps(from: loc) }
+
+        // Claude research for a call number or subjects still missing (identity stays fixed).
+        if deep, !record.hasAuthoritativeCallNumber || record.subjects.isEmpty {
+            let r: CatalogRecord?
+            if let researched { r = researched } else { r = try? await LibrarianService().research(anchor, partial: record) }
+            if let r, MatchCheck.verifies(r, anchor) {
+                if !record.hasAuthoritativeCallNumber, !r.lcCallNumber.isEmpty {
+                    record.lcCallNumber = r.lcCallNumber; record.callNumberSource = r.callNumberSource
+                }
+                record.fillGaps(from: r)
+            }
         }
 
-        // 4. Claude research with web search.
-        if deep, !record.hasAuthoritativeCallNumber || record.subjects.isEmpty,
-           let researched = try? await LibrarianService().research(clues, partial: record),
-           title.isEmpty || TextMatch.score(title, researched.title + " " + researched.subtitle) >= 0.3 {
-            var merged = researched
-            merged.fillGaps(from: record)
-            // Keep an authoritative LC call number over anything proposed.
-            if record.hasAuthoritativeCallNumber { merged.lcCallNumber = record.lcCallNumber; merged.callNumberSource = record.callNumberSource }
-            record = merged
-        }
-
-        // Final safeguard: never return a record for a different book than the one asked about.
-        if !title.isEmpty, !record.title.isEmpty, TextMatch.score(title, record.title + " " + record.subtitle) < 0.3 {
-            guard let fallback = candidates.first(where: { TextMatch.score(title, $0.title + " " + $0.subtitle) >= 0.3 }) else { return nil }
-            record = fallback
-        }
-        if record.title.isEmpty && record.lcCallNumber.isEmpty { return nil }
-        if record.title.isEmpty { record.title = title }
+        // 3. Final verification against what was read or typed.
+        guard MatchCheck.verifies(record, clues) else { return nil }
         if record.authors.isEmpty { record.authors = clues.authors }
         record.normalize()
         return record
     }
 
-    /// How well a candidate edition matches the clues: title most of all, then author and publisher.
+    /// How well a verified candidate matches: title, then author, publisher and ISBN.
     private func score(_ c: CatalogRecord, _ clues: BookClues) -> Double {
-        var s = TextMatch.score(clues.title, c.title + " " + c.subtitle)
-        if let a = clues.authors.first, !a.isEmpty {
-            let surname = a.split(separator: " ").last.map(String.init) ?? a
-            if c.authors.joined(separator: " ").localizedCaseInsensitiveContains(surname) { s += 0.25 }
-        }
+        var s = clues.title.isEmpty ? MatchCheck.coverage(of: c.title, in: clues.spineText)
+                                    : TextMatch.score(clues.title, c.title + " " + c.subtitle)
+        if MatchCheck.authorsMatch(clues.authors, c) == true { s += 0.3 }
         if !clues.publisher.isEmpty, TextMatch.score(clues.publisher, c.publisher) > 0.5 { s += 0.2 }
-        if !clues.isbn.isEmpty, c.isbn == clues.isbn, isbnTrusted(c, clues) { s += 1 }
+        if !clues.isbn.isEmpty, c.isbn == clues.isbn { s += 0.5 }
+        if !c.isbn.isEmpty { s += 0.05 }          // a concrete edition is more useful
         return s
-    }
-
-    /// An ISBN only counts when the book it belongs to also matches the title given. A title the
-    /// user typed always wins over an ISBN left over from an earlier, wrong identification.
-    private func isbnTrusted(_ c: CatalogRecord, _ clues: BookClues) -> Bool {
-        clues.title.isEmpty || TextMatch.score(clues.title, c.title + " " + c.subtitle) >= 0.3
     }
 
     // MARK: Google Books
 
-    private func googleBooks(title: String, author: String, isbn: String) async -> [CatalogRecord] {
+    private func googleBooks(title: String, author: String, isbn: String, freeText: String? = nil) async -> [CatalogRecord] {
         var q: String
-        if !isbn.isEmpty && title.isEmpty { q = "isbn:\(isbn)" }
+        if let freeText { q = freeText }
+        else if !isbn.isEmpty && title.isEmpty { q = "isbn:\(isbn)" }
         else {
             q = "intitle:\(title)"
-            if let surname = author.split(separator: " ").last { q += " inauthor:\(surname)" }
+            if !author.isEmpty { q += " inauthor:\(MatchCheck.surname(author))" }
         }
         var c = URLComponents(string: "https://www.googleapis.com/books/v1/volumes")!
         c.queryItems = [URLQueryItem(name: "q", value: q), URLQueryItem(name: "maxResults", value: "10"),
@@ -212,15 +236,15 @@ struct CatalogService {
 
     // MARK: Open Library
 
-    private func openLibrarySearch(title: String, author: String) async -> [CatalogRecord] {
-        guard !title.isEmpty else { return [] }
+    private func openLibrarySearch(title: String, author: String, freeText: String? = nil) async -> [CatalogRecord] {
+        guard !title.isEmpty || freeText != nil else { return [] }
         var c = URLComponents(string: "https://openlibrary.org/search.json")!
         c.queryItems = [
-            URLQueryItem(name: "title", value: title),
-            URLQueryItem(name: "limit", value: "5"),
+            freeText.map { URLQueryItem(name: "q", value: $0) } ?? URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "limit", value: "8"),
             URLQueryItem(name: "fields", value: "title,subtitle,author_name,lcc,lccn,isbn,first_publish_year,publisher,subject")
         ]
-        if !author.isEmpty { c.queryItems?.append(URLQueryItem(name: "author", value: author)) }
+        if freeText == nil, !author.isEmpty { c.queryItems?.append(URLQueryItem(name: "author", value: author)) }
         guard let json = await getJSON(c.url!) as? [String: Any],
               let docs = json["docs"] as? [[String: Any]] else { return [] }
         return docs.map { d in
@@ -265,8 +289,8 @@ struct CatalogService {
 
     // MARK: Library of Congress catalog
 
-    /// LC's catalog over SRU. Returns the record that best matches the clues.
-    private func lcSRU(query: String, clues: BookClues) async -> CatalogRecord? {
+    /// LC's catalog over SRU. Returns the record for the identified book, or nil.
+    private func lcSRU(query: String, anchor: BookClues) async -> CatalogRecord? {
         var c = URLComponents(string: "http://lx2.loc.gov:210/lcdb")!
         c.queryItems = [
             URLQueryItem(name: "version", value: "1.1"),
@@ -276,26 +300,21 @@ struct CatalogService {
             URLQueryItem(name: "recordSchema", value: "mods")
         ]
         guard let url = c.url, let data = await getData(url) else { return nil }
-        let records = MODSParser.parse(data)
-        let best = records.max { TextMatch.score(clues.title, $0.title + " " + $0.subtitle) < TextMatch.score(clues.title, $1.title + " " + $1.subtitle) }
-        guard var r = best else { return nil }
-        // Even a record found by ISBN must match a title the user gave.
-        let needed = query.hasPrefix("bath.isbn") ? 0.3 : 0.45
-        if !clues.title.isEmpty, TextMatch.score(clues.title, r.title + " " + r.subtitle) < needed { return nil }
+        let matching = MODSParser.parse(data).filter { MatchCheck.verifies($0, anchor) }
+        guard var r = matching.max(by: { TextMatch.score(anchor.title, $0.title) < TextMatch.score(anchor.title, $1.title) }) else { return nil }
         r.sources = ["Library of Congress"]
         if !r.lcCallNumber.isEmpty { r.callNumberSource = "Library of Congress" }
         if !r.lccn.isEmpty { r.catalogURL = "https://lccn.loc.gov/\(r.lccn)" }
         return r
     }
 
-    /// LC permalink record by LCCN.
-    private func lcByLCCN(_ lccn: String, clues: BookClues) async -> CatalogRecord? {
+    /// LC permalink record by LCCN; an LCCN from another source must lead to the same book.
+    private func lcByLCCN(_ lccn: String, anchor: BookClues) async -> CatalogRecord? {
         let clean = lccn.replacingOccurrences(of: " ", with: "")
         guard let url = URL(string: "https://lccn.loc.gov/\(clean)/mods"),
               let data = await getData(url),
-              var r = MODSParser.parse(data).first else { return nil }
-        // An LCCN taken from another source can point at a different book; the title must agree.
-        if !clues.title.isEmpty, TextMatch.score(clues.title, r.title + " " + r.subtitle) < 0.3 { return nil }
+              var r = MODSParser.parse(data).first,
+              MatchCheck.verifies(r, anchor) else { return nil }
         if r.lccn.isEmpty { r.lccn = clean }
         r.sources = ["Library of Congress"]
         if !r.lcCallNumber.isEmpty { r.callNumberSource = "Library of Congress" }
@@ -304,30 +323,31 @@ struct CatalogService {
     }
 
     /// loc.gov collections search (JSON), a weaker fallback.
-    private func locSearch(title: String, author: String) async -> CatalogRecord? {
+    private func locSearch(anchor: BookClues) async -> CatalogRecord? {
+        let author = anchor.authors.first.map(MatchCheck.surname) ?? ""
         var c = URLComponents(string: "https://www.loc.gov/books/")!
         c.queryItems = [
-            URLQueryItem(name: "q", value: [title, author].filter { !$0.isEmpty }.joined(separator: " ")),
+            URLQueryItem(name: "q", value: [anchor.title, author].filter { !$0.isEmpty }.joined(separator: " ")),
             URLQueryItem(name: "fo", value: "json"),
             URLQueryItem(name: "c", value: "8"),
             URLQueryItem(name: "at", value: "results")
         ]
         guard let json = await getJSON(c.url!) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else { return nil }
-        let withCall = results.filter { !Self.firstString($0["call_number"]).isEmpty }
-        guard let best = withCall.max(by: {
-            TextMatch.score(title, $0["title"] as? String ?? "") < TextMatch.score(title, $1["title"] as? String ?? "")
-        }), TextMatch.score(title, best["title"] as? String ?? "") > 0.45 else { return nil }
-        var r = CatalogRecord()
-        r.title = best["title"] as? String ?? ""
-        r.lcCallNumber = Self.firstString(best["call_number"])
-        r.callNumberSource = "Library of Congress"
-        r.lccn = Self.firstString(best["number_lccn"])
-        r.subjects = Array(Self.strings(best["subject"]).prefix(8))
-        r.year = Self.firstString(best["date"])
-        r.sources = ["Library of Congress"]
-        r.catalogURL = best["id"] as? String ?? ""
-        return r
+        for item in results where !Self.firstString(item["call_number"]).isEmpty {
+            var r = CatalogRecord()
+            r.title = item["title"] as? String ?? ""
+            r.authors = Self.strings(item["contributor"])
+            r.lcCallNumber = Self.firstString(item["call_number"])
+            r.callNumberSource = "Library of Congress"
+            r.lccn = Self.firstString(item["number_lccn"])
+            r.subjects = Array(Self.strings(item["subject"]).prefix(8))
+            r.year = Self.firstString(item["date"])
+            r.sources = ["Library of Congress"]
+            r.catalogURL = item["id"] as? String ?? ""
+            if MatchCheck.verifies(r, anchor) { return r }
+        }
+        return nil
     }
 
     // MARK: Helpers
@@ -506,6 +526,70 @@ enum LCSH {
     static func main(_ heading: String) -> String {
         heading.components(separatedBy: " -- ").first ?? heading
     }
+}
+
+// MARK: - Verifying a match
+
+/// Decides whether a catalog record is the book that was read or typed: the title must match and,
+/// when both sides name authors, an author's surname must match too.
+enum MatchCheck {
+    /// "Jacobs, Jane, 1916-2006" or "Jane Jacobs" → "jacobs"
+    static func surname(_ name: String) -> String {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        if let comma = n.firstIndex(of: ",") { return String(n[..<comma]).trimmingCharacters(in: .whitespaces) }
+        return n.split(separator: " ").last.map(String.init) ?? n
+    }
+
+    private static func fold(_ s: String) -> String {
+        s.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+    }
+
+    /// true / false when both sides name authors; nil when either side has none to compare.
+    static func authorsMatch(_ wanted: [String], _ c: CatalogRecord) -> Bool? {
+        let want = wanted.map { fold(surname($0)) }.filter { $0.count > 1 }
+        let names = fold((c.authors + [c.authorHeading]).joined(separator: " "))
+        guard !want.isEmpty, !names.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        let words = Set(names.components(separatedBy: CharacterSet.letters.inverted))
+        return want.contains { w in words.contains(w) || names.contains(w) }
+    }
+
+    /// Share of the title's significant words that appear in `text` (e.g. printed on the spine).
+    static func coverage(of title: String, in text: String) -> Double {
+        let t = TextMatch.tokens(title), x = TextMatch.tokens(text)
+        guard !t.isEmpty else { return 0 }
+        return Double(t.intersection(x).count) / Double(t.count)
+    }
+
+    static func verifies(_ c: CatalogRecord, _ clues: BookClues) -> Bool {
+        let full = c.title + " " + c.subtitle
+        if !clues.title.isEmpty {
+            guard TextMatch.score(clues.title, full) >= 0.5 else { return false }
+        } else if !clues.spineText.isEmpty {
+            guard !c.title.isEmpty, coverage(of: c.title, in: clues.spineText) >= 0.6 else { return false }
+        } else if !clues.isbn.isEmpty {
+            guard c.isbn == clues.isbn else { return false }
+        }
+        if !clues.authors.isEmpty {
+            if authorsMatch(clues.authors, c) == false { return false }
+        } else if clues.title.isEmpty, !clues.spineText.isEmpty, !c.authors.isEmpty {
+            // Repairing from a spine: if the spine shows an author, it has to be this one.
+            let spineWords = TextMatch.tokens(clues.spineText)
+            let theirs = c.authors.map { fold(surname($0)) }
+            let spineHasTheirs = theirs.contains { spineWords.contains($0) }
+            if !spineHasTheirs && coverage(of: c.title, in: clues.spineText) < 0.9 { return false }
+        }
+        return true
+    }
+
+    /// Spine text cleaned up for a free-text search (drops very short fragments and punctuation).
+    static func searchText(fromSpine spine: String) -> String {
+        spine.components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted).joined(separator: " ")
+            .split(separator: " ").filter { $0.count > 1 }.prefix(14).joined(separator: " ")
+    }
+}
+
+extension Array where Element: Hashable {
+    func uniqued() -> [Element] { var seen = Set<Element>(); return filter { seen.insert($0).inserted } }
 }
 
 // MARK: - Title matching

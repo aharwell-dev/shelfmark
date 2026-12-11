@@ -83,6 +83,11 @@ struct SettingsView: View {
                               systemImage: "building.columns")
                     }
                     .disabled(recataloging)
+                    NavigationLink {
+                        CatalogCheckView()
+                    } label: {
+                        Label("Check catalog matches", systemImage: "checkmark.shield")
+                    }
                     Button {
                         Task { await recomputeColors() }
                     } label: {

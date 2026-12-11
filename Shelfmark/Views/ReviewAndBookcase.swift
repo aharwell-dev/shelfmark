@@ -146,10 +146,7 @@ struct ReviewModeView: View {
 @MainActor
 func applyIdentification(_ record: CatalogRecord?, _ clues: BookClues, to book: Book) {
     // Start from a clean record so nothing from the earlier identification survives.
-    book.title = ""; book.subtitle = ""; book.authorsText = ""; book.authorHeading = ""
-    book.publisher = ""; book.edition = ""; book.publicationPlace = ""; book.year = ""
-    book.isbn = ""; book.lccn = ""; book.lcCallNumber = ""; book.lcClass = ""; book.callNumberSource = ""
-    book.subjectsText = ""; book.catalogSource = ""; book.catalogURL = ""
+    clearCatalogFields(book)
     if let record {
         apply(record, to: book)
         if book.authorsText.isEmpty { book.authorsText = clues.authors.joined(separator: ", ") }

@@ -100,15 +100,51 @@ export function titleScore(q, c) {
   return 0.75 * inter / a.size + 0.25 * inter / b.size;
 }
 
-/** An ISBN only counts when its book also matches the title given; a typed title beats a stale ISBN. */
-const isbnTrusted = (c, clues) => !clues.title || titleScore(clues.title, `${c.title} ${c.subtitle}`) >= 0.3;
+// MARK: Verifying a match: the title must match and, when both sides name authors, so must a surname.
+
+const fold = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+export const surnameOf = (name) => { const n = String(name || "").trim(); return n.includes(",") ? n.split(",")[0].trim() : n.split(/\s+/).at(-1) || n; };
+
+/** true / false when both sides name authors; null when either has none to compare. */
+export function authorsMatch(wanted, c) {
+  const want = (wanted || []).map((a) => fold(surnameOf(a))).filter((w) => w.length > 1);
+  const names = fold([...(c.authors || []), c.authorHeading || ""].join(" "));
+  if (!want.length || !names.trim()) return null;
+  const words = new Set(names.split(/[^a-z]+/));
+  return want.some((w) => words.has(w) || names.includes(w));
+}
+
+/** Share of the title's significant words that appear in `text` (e.g. printed on the spine). */
+export function coverage(title, text) {
+  const t = tokens(title), x = tokens(text);
+  if (!t.size) return 0;
+  let n = 0; for (const w of t) if (x.has(w)) n++;
+  return n / t.size;
+}
+
+export function verifies(c, clues) {
+  const full = `${c.title || ""} ${c.subtitle || ""}`;
+  if (clues.title) { if (titleScore(clues.title, full) < 0.5) return false; }
+  else if (clues.spineText) { if (!c.title || coverage(c.title, clues.spineText) < 0.6) return false; }
+  else if (clues.isbn) { if (c.isbn !== clues.isbn) return false; }
+  if (clues.authors?.length) { if (authorsMatch(clues.authors, c) === false) return false; }
+  else if (!clues.title && clues.spineText && c.authors?.length) {
+    // Repairing from a spine: if the spine shows an author, it has to be this one.
+    const spine = tokens(clues.spineText);
+    const theirs = c.authors.some((a) => spine.has(fold(surnameOf(a))));
+    if (!theirs && coverage(c.title, clues.spineText) < 0.9) return false;
+  }
+  return true;
+}
+
+const searchTextFromSpine = (spine) => String(spine).replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 1).slice(0, 14).join(" ");
 
 function score(c, clues) {
-  let s = titleScore(clues.title, `${c.title} ${c.subtitle}`);
-  const surname = (clues.authors?.[0] || "").split(" ").at(-1);
-  if (surname && c.authors.join(" ").toLowerCase().includes(surname.toLowerCase())) s += 0.25;
+  let s = clues.title ? titleScore(clues.title, `${c.title} ${c.subtitle}`) : coverage(c.title, clues.spineText);
+  if (authorsMatch(clues.authors, c) === true) s += 0.3;
   if (clues.publisher && titleScore(clues.publisher, c.publisher) > 0.5) s += 0.2;
-  if (clues.isbn && c.isbn === clues.isbn && isbnTrusted(c, clues)) s += 1;
+  if (clues.isbn && c.isbn === clues.isbn) s += 0.5;
+  if (c.isbn) s += 0.05;
   return s;
 }
 
@@ -125,10 +161,10 @@ async function getJSON(url) {
   try { return t ? JSON.parse(t) : null; } catch { return null; }
 }
 
-async function googleBooks(title, author, isbn) {
-  const byIsbn = isbn && !title;
-  let q = byIsbn ? `isbn:${isbn}` : `intitle:${title}`;
-  if (!byIsbn && author) q += ` inauthor:${author.split(" ").at(-1)}`;
+async function googleBooks(title, author, isbn, freeText) {
+  const byIsbn = isbn && !title && !freeText;
+  let q = freeText || (byIsbn ? `isbn:${isbn}` : `intitle:${title}`);
+  if (!freeText && !byIsbn && author) q += ` inauthor:${surnameOf(author)}`;
   const json = await getJSON(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=10&printType=books`);
   return (json?.items || []).map(({ volumeInfo: v = {} }) => {
     const ids = v.industryIdentifiers || [];
@@ -138,10 +174,11 @@ async function googleBooks(title, author, isbn) {
   });
 }
 
-async function openLibrarySearch(title, author) {
-  if (!title) return [];
-  const p = new URLSearchParams({ title, limit: "5", fields: "title,subtitle,author_name,lcc,lccn,isbn,first_publish_year,publisher,subject" });
-  if (author) p.set("author", author);
+async function openLibrarySearch(title, author, freeText) {
+  if (!title && !freeText) return [];
+  const p = new URLSearchParams({ limit: "8", fields: "title,subtitle,author_name,lcc,lccn,isbn,first_publish_year,publisher,subject" });
+  if (freeText) p.set("q", freeText); else p.set("title", title);
+  if (!freeText && author) p.set("author", author);
   const json = await getJSON(`https://openlibrary.org/search.json?${p}`);
   return (json?.docs || []).map((d) => {
     const isbns = d.isbn || [];
@@ -220,101 +257,118 @@ export function parseMODS(xmlText) {
   });
 }
 
-async function lcSRU(query, clues) {
+async function lcSRU(query, anchor) {
   const p = new URLSearchParams({ version: "1.1", operation: "searchRetrieve", query, maximumRecords: "5", recordSchema: "mods" });
   const t = await getText(`http://lx2.loc.gov:210/lcdb?${p}`);
   if (!t) return null;
-  const recs = parseMODS(t);
-  if (!recs.length) return null;
-  const best = recs.reduce((a, b) => (titleScore(clues.title, `${b.title} ${b.subtitle}`) > titleScore(clues.title, `${a.title} ${a.subtitle}`) ? b : a));
-  // Even a record found by ISBN must match a title the user gave.
-  const needed = query.startsWith("bath.isbn") ? 0.3 : 0.45;
-  if (clues.title && titleScore(clues.title, `${best.title} ${best.subtitle}`) < needed) return null;
-  return best;
+  const matching = parseMODS(t).filter((r) => verifies(r, anchor));
+  if (!matching.length) return null;
+  return matching.reduce((a, b) => (titleScore(anchor.title, b.title) > titleScore(anchor.title, a.title) ? b : a));
 }
 
-async function lcByLCCN(lccn, clues) {
+/** LC permalink record by LCCN; an LCCN taken from another source must lead to the same book. */
+async function lcByLCCN(lccn, anchor) {
   const clean = lccn.replace(/\s/g, "");
   const t = await getText(`https://lccn.loc.gov/${clean}/mods`);
   const r = t ? parseMODS(t)[0] : null;
-  if (!r) return null;
-  // An LCCN taken from another source can point at a different book; the title must agree.
-  if (clues.title && titleScore(clues.title, `${r.title} ${r.subtitle}`) < 0.3) return null;
+  if (!r || !verifies(r, anchor)) return null;
   r.lccn ||= clean; r.catalogURL = `https://lccn.loc.gov/${clean}`;
   return r;
 }
 
-async function locSearch(title, author) {
-  const p = new URLSearchParams({ q: [title, author].filter(Boolean).join(" "), fo: "json", c: "8", at: "results" });
+async function locSearch(anchor) {
+  const author = anchor.authors?.[0] ? surnameOf(anchor.authors[0]) : "";
+  const p = new URLSearchParams({ q: [anchor.title, author].filter(Boolean).join(" "), fo: "json", c: "8", at: "results" });
   const json = await getJSON(`https://www.loc.gov/books/?${p}`);
   const first = (x) => (Array.isArray(x) ? x[0] : x) || "";
-  const cands = (json?.results || []).filter((r) => first(r.call_number));
-  if (!cands.length) return null;
-  const best = cands.reduce((a, b) => (titleScore(title, b.title) > titleScore(title, a.title) ? b : a));
-  if (titleScore(title, best.title) <= 0.45) return null;
-  return { ...emptyRecord(), title: best.title || "", lcCallNumber: first(best.call_number), callNumberSource: "Library of Congress",
-    lccn: first(best.number_lccn), subjects: arr(best.subject).slice(0, 8), year: first(best.date), sources: ["Library of Congress"], catalogURL: best.id || "" };
+  for (const item of json?.results || []) {
+    if (!first(item.call_number)) continue;
+    const r = { ...emptyRecord(), title: item.title || "", authors: arr(item.contributor), lcCallNumber: first(item.call_number),
+      callNumberSource: "Library of Congress", lccn: first(item.number_lccn), subjects: arr(item.subject).slice(0, 8),
+      year: first(item.date), sources: ["Library of Congress"], catalogURL: item.id || "" };
+    if (verifies(r, anchor)) return r;
+  }
+  return null;
 }
 
 // MARK: Pipeline
 
 /**
- * Same order as the iPhone app: candidate editions (Google Books, Open Library), the LC catalog
- * by LCCN / ISBN / title-and-author, Open Library editions and loc.gov, then optional Claude
- * research with web search. Returns a normalized record or null.
+ * Same order as the iPhone app, so a record for a different book can never slip in:
+ * 1. Identify the book: candidate editions (Google Books, Open Library, or Claude research when
+ *    neither finds it) must match both title and author; the best fixes the book's identity.
+ * 2. Library of Congress data last, for exactly that book (ISBN, LCCN, title and author); every LC
+ *    record must match the identified title and author before its call number is used.
+ * 3. Verify the finished record against the original clues.
+ * With no title (repairing from a spine), the spine text is searched and a candidate's title must
+ * be printed on the spine.
  */
 export async function lookup(clues, { deep = true } = {}) {
-  const title = String(clues.title || "").trim();
-  if (!title && !clues.isbn) return null;
-  const author = clues.authors?.[0] || "";
+  clues = { ...clues, title: String(clues.title || "").trim(), authors: clues.authors || [] };
+  const title = clues.title;
+  const spineMode = !title && !!String(clues.spineText || "").trim();
+  if (!title && !clues.isbn && !spineMode) return null;
+  const author = clues.authors[0] || "";
+  const freeText = spineMode ? searchTextFromSpine(clues.spineText) : null;
 
-  let cands = [...(await googleBooks(title, author, clues.isbn)), ...(await openLibrarySearch(title, author))];
-  cands.sort((a, b) => score(b, clues) - score(a, clues));
-  cands = cands.filter((c) => score(c, clues) > 0.45 || (clues.isbn && c.isbn === clues.isbn && isbnTrusted(c, clues)));
+  // 1. Identify the book.
+  const [gb, ol] = await Promise.all([googleBooks(title, author, clues.isbn, freeText), openLibrarySearch(title, author, freeText)]);
+  const cands = [...gb, ...ol].filter((c) => verifies(c, clues)).sort((a, b) => score(b, clues) - score(a, clues));
+  if (title && clues.isbn && !cands.some((c) => c.isbn === clues.isbn)) clues = { ...clues, isbn: "" };   // stale ISBN
 
-  // An ISBN that matched none of the books with this title is stale; don't let it steer later steps.
-  if (title && clues.isbn && !cands.some((c) => c.isbn === clues.isbn)) clues = { ...clues, isbn: "" };
-
-  let record = cands[0] ? { ...cands[0], sources: [...cands[0].sources] } : emptyRecord();
-  const isbns = [clues.isbn, ...cands.slice(0, 3).map((c) => c.isbn)].filter(Boolean);
-  const lccns = cands.slice(0, 3).map((c) => c.lccn).filter(Boolean);
-
-  let lc = null;
-  for (const l of lccns) if (!lc) lc = await lcByLCCN(l, clues);
-  for (const i of isbns.slice(0, 3)) if (!lc) lc = await lcSRU(`bath.isbn=${i}`, clues);
-  if (!lc && title) {
-    let q = `dc.title="${title.replace(/"/g, "")}"`;
-    const surname = author.split(" ").at(-1);
-    if (surname) q += ` and dc.creator="${surname}"`;
-    lc = await lcSRU(q, clues);
+  let identity = cands[0] ? { ...cands[0], sources: [...cands[0].sources] } : null, researched = null;
+  if (!identity && deep) {
+    try { const r = await researchBook(clues, {}); if (r && verifies(r, clues)) identity = researched = r; }
+    catch (e) { console.warn("research failed:", e.message); }
   }
-  if (lc) record = fillGaps(lc, record);
+  if (!identity) return null;
+  let record = identity;
 
-  if (!record.lcCallNumber) for (const i of isbns.slice(0, 3)) {
+  // From here on, everything must match this identified book.
+  const anchor = { title: record.title, authors: record.authors.length ? record.authors : clues.authors, publisher: record.publisher, isbn: record.isbn };
+  const same = cands.filter((c) => verifies(c, anchor));
+  const uniq = (a) => [...new Set(a.filter(Boolean))];
+  const isbns = uniq([record.isbn, ...same.slice(0, 4).map((c) => c.isbn)]);
+  const lccns = uniq([record.lccn, ...same.slice(0, 4).map((c) => c.lccn)]);
+
+  // 2. Library of Congress data, last.
+  let lc = null;
+  for (const i of isbns.slice(0, 3)) if (!lc) lc = await lcSRU(`bath.isbn=${i}`, anchor);
+  for (const l of lccns.slice(0, 3)) if (!lc) lc = await lcByLCCN(l, anchor);
+  if (!lc) {
+    let q = `dc.title="${anchor.title.replace(/"/g, "")}"`;
+    if (anchor.authors[0]) q += ` and dc.creator="${surnameOf(anchor.authors[0])}"`;
+    lc = await lcSRU(q, anchor);
+  }
+  if (lc) {
+    if (lc.title) { record.title = lc.title; record.subtitle = lc.subtitle; }
+    if (lc.lcCallNumber) { record.lcCallNumber = lc.lcCallNumber; record.callNumberSource = "Library of Congress"; }
+    if (lc.subjects.length) record.subjects = lc.subjects;
+    if (lc.authorHeading) record.authorHeading = lc.authorHeading;
+    if (lc.lccn) record.lccn = lc.lccn;
+    if (lc.catalogURL) record.catalogURL = lc.catalogURL;
+    for (const k of ["edition", "place", "publisher", "year"]) if (!record[k]) record[k] = lc[k];
+    if (!record.sources.includes("Library of Congress")) record.sources.push("Library of Congress");
+  }
+  if (!hasAuthoritativeCall(record)) for (const i of isbns.slice(0, 3)) {
     if (record.lcCallNumber) break;
     const ed = await openLibraryEdition(i);
-    if (ed && (!title || titleScore(title, `${ed.title} ${ed.subtitle}`) >= 0.3)) fillGaps(record, ed);
+    if (ed && verifies(ed, anchor)) fillGaps(record, ed);
   }
-  if (!record.lcCallNumber && title) { const l = await locSearch(title, author); if (l) fillGaps(record, l); }
+  if (!record.lcCallNumber) { const l = await locSearch(anchor); if (l) fillGaps(record, l); }
 
   if (deep && (!hasAuthoritativeCall(record) || !record.subjects.length)) {
     try {
-      const researched = await researchBook(clues, record);
-      if (researched && (!title || titleScore(title, `${researched.title} ${researched.subtitle}`) >= 0.3)) {
-        const keep = hasAuthoritativeCall(record) ? { lcCallNumber: record.lcCallNumber, callNumberSource: record.callNumberSource } : {};
-        record = { ...fillGaps(researched, record), ...keep };
+      const r = researched || await researchBook(anchor, record);
+      if (r && verifies(r, anchor)) {
+        if (!hasAuthoritativeCall(record) && r.lcCallNumber) { record.lcCallNumber = r.lcCallNumber; record.callNumberSource = r.callNumberSource; }
+        fillGaps(record, r);
       }
     } catch (e) { console.warn("research failed:", e.message); }
   }
 
-  // Final safeguard: never return a record for a different book than the one asked about.
-  if (title && record.title && titleScore(title, `${record.title} ${record.subtitle}`) < 0.3) {
-    const fallback = cands.find((c) => titleScore(title, `${c.title} ${c.subtitle}`) >= 0.3);
-    if (!fallback) return null;
-    record = { ...fallback, sources: [...fallback.sources] };
-  }
-  if (!record.title && !record.lcCallNumber) return null;
-  record.title ||= title;
-  if (!record.authors.length) record.authors = clues.authors || [];
+  // 3. Final verification.
+  if (!verifies(record, clues)) return null;
+  if (!record.authors.length) record.authors = clues.authors;
   return normalizeRecord(record);
 }

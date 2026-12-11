@@ -16,7 +16,9 @@ struct BookDetailView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
 
-                if book.isUnidentified || book.catalogStatus == .notFound {
+                if let problem = CatalogCheck.problem(book) {
+                    mismatchPrompt(problem)
+                } else if book.isUnidentified || book.catalogStatus == .notFound {
                     identifyPrompt
                 }
 
@@ -126,6 +128,32 @@ struct BookDetailView: View {
                 .font(.callout).foregroundStyle(Theme.inkMuted)
             Button { identifying = true } label: { Label("Identify this book", systemImage: "camera.viewfinder") }
                 .buttonStyle(SignalButtonStyle())
+        }
+        .padding(14)
+        .background(Color.yellow.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func mismatchPrompt(_ problem: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("This record may be for a different book", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(.yellow)
+            Text("\(problem), but the record is for “\(book.title)”.").font(.callout).foregroundStyle(Theme.inkMuted)
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        lookingUp = "fix"
+                        _ = await CatalogCheck.repair(book)
+                        try? context.save()
+                        lookingUp = nil
+                    }
+                } label: { Label(lookingUp == "fix" ? "Looking up…" : "Look up from spine", systemImage: "wand.and.stars") }
+                .buttonStyle(SignalButtonStyle())
+                .disabled(lookingUp != nil)
+                Button { identifying = true } label: { Text("Identify") }
+                    .buttonStyle(SignalButtonStyle(filled: false))
+            }
+            Button("The record is correct") { book.verified = true; try? context.save() }
+                .font(.footnote)
         }
         .padding(14)
         .background(Color.yellow.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))

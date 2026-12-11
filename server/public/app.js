@@ -183,6 +183,53 @@ function labelLines(c) {
 const searchBlob = (b) => [b.title, b.subtitle, b.authorsText, b.authorHeading, b.spineText, b.publisher, b.edition, b.year,
   b.isbn, b.lccn, b.lcCallNumber, b.subjectsText, address(b), b.notes].join(" ").toLowerCase();
 
+// Matching (same rules as the iPhone app and server)
+const STOP = new Set(["the", "a", "an", "of", "and", "in", "on", "to", "for"]);
+const tokens = (s) => new Set(String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z0-9]+/).filter((t) => t.length > 1 && !STOP.has(t)));
+function titleScore(q, c) {
+  const a = tokens(q), b = tokens(c); if (!a.size || !b.size) return 0;
+  let n = 0; for (const t of a) if (b.has(t)) n++;
+  return 0.75 * n / a.size + 0.25 * n / b.size;
+}
+function coverage(title, text) { const t = tokens(title), x = tokens(text); if (!t.size) return 0; let n = 0; for (const w of t) if (x.has(w)) n++; return n / t.size; }
+const surnameOf = (n) => { n = String(n || "").trim(); return (n.includes(",") ? n.split(",")[0] : n.split(/\s+/).at(-1) || "").toLowerCase(); };
+const splitNames = (s) => String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
+
+/** Why a book's record looks like it's for a different book than its spine, or null. Confirmed books are trusted. */
+function mismatch(b) {
+  if (b.verified || !b.title || statusOf(b) === "pending") return null;
+  const rec = `${b.title} ${b.subtitle || ""}`;
+  if (b.spineTitle) {
+    if (titleScore(b.spineTitle, rec) < 0.5 && titleScore(b.title, b.spineTitle) < 0.5) return `Spine reads “${b.spineTitle}”`;
+    const want = splitNames(b.spineAuthors).map(surnameOf).filter((w) => w.length > 1);
+    const names = `${b.authorsText || ""} ${b.authorHeading || ""}`.toLowerCase();
+    if (want.length && names.trim() && !want.some((w) => names.includes(w))) return `Spine names ${b.spineAuthors}`;
+    return null;
+  }
+  const spine = String(b.spineText || "").trim();
+  return spine && coverage(b.title, spine) < 0.5 ? `Spine reads “${spine}”` : null;
+}
+
+const BLANK = { title: "", subtitle: "", authorsText: "", authorHeading: "", publisher: "", edition: "", publicationPlace: "", year: "",
+                isbn: "", lccn: "", lcCallNumber: "", lcClass: "", callNumberSource: "", subjectsText: "", catalogSource: "", catalogURL: "" };
+
+/** Looks a book up again from its spine (title and author verified, LC last) and replaces its record. */
+async function repairFromSpine(uid) {
+  const b = state.records.book[uid]; if (!b) return null;
+  const was = b.title;
+  const body = b.spineTitle ? { title: b.spineTitle, authors: splitNames(b.spineAuthors), designNotes: b.graphicNotes }
+                            : { title: "", authors: [], spineText: b.spineText, designNotes: b.graphicNotes };
+  const res = await api("/api/lookup", { method: "POST", body });
+  if (res.record) {
+    const r = applyRecord({ ...b, ...BLANK }, res.record);
+    if (!r.authorsText) r.authorsText = b.spineAuthors || "";
+    update("book", uid, { ...BLANK, ...r });
+    return { uid, was, now: state.records.book[uid].title, fixed: true };
+  }
+  update("book", uid, { ...BLANK, title: b.spineTitle || "", authorsText: b.spineAuthors || "", catalogStatusRaw: b.spineTitle ? "notFound" : "pending" });
+  return { uid, was, fixed: false };
+}
+
 /** Applies a catalog record from the server to a book, the same way the iPhone app does. */
 function applyRecord(b, r) {
   const authoritative = !!r.lcCallNumber && !/proposed/i.test(r.callNumberSource || "");
@@ -281,12 +328,12 @@ function render() {
   renderSide(r.name);
   const main = $(".main");
   const views = { catalog: viewCatalog, book: viewBook, subjects: viewSubjects, subject: viewSubject, finder: viewFinder,
-                  bookcase: viewBookcase, review: viewReview, settings: viewSettings };
+                  bookcase: viewBookcase, review: viewReview, settings: viewSettings, check: viewCheck };
   (views[r.name] || viewCatalog)(main, r.arg);
 }
 
 function renderSide(name) {
-  const top = { book: "catalog", subject: "subjects", bookcase: "finder" }[name] || name;
+  const top = { book: "catalog", subject: "subjects", bookcase: "finder", check: "settings" }[name] || name;
   const items = [["catalog", "Catalog"], ["finder", "Finder"], ["subjects", "Subjects"], ["review", "Review"], ["settings", "Settings"]];
   $(".side").innerHTML = `
     <div class="brand">Shelf<span>mark</span></div>
@@ -488,7 +535,11 @@ function viewBook(main, uid) {
         </div>
       </div>
     </div>
-    ${isUnidentified(b) || statusOf(b) === "notFound" ? `<div class="warn" style="margin-bottom:20px"><b>${b.title ? "No catalog record found" : "This spine wasn't identified"}</b>
+    ${mismatch(b) ? `<div class="warn" style="margin-bottom:20px"><b>This record may be for a different book</b>
+      <p>${esc(mismatch(b))}, but the record is for “${esc(b.title)}”.</p>
+      <div class="actions"><button class="btn" data-act="fix-one" data-uid="${b.uid}">Look up from spine</button><button class="btn ghost" data-act="identify" data-uid="${b.uid}">Identify</button>
+      <button class="btn ghost" data-act="verify" data-uid="${b.uid}">The record is correct</button></div></div>` :
+      isUnidentified(b) || statusOf(b) === "notFound" ? `<div class="warn" style="margin-bottom:20px"><b>${b.title ? "No catalog record found" : "This spine wasn't identified"}</b>
       <p>Upload a photo of the cover, title page or copyright page, or type the title and author.</p>
       <button class="btn" data-act="identify" data-uid="${b.uid}">Identify this book</button></div>` : ""}
     <div class="grid2">
@@ -872,6 +923,37 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ============================================================
+   Catalog check: records that don't match their spine
+   ============================================================ */
+const check = { running: false, done: 0, total: 0, results: [] };
+function viewCheck(main) {
+  const suspects = books().filter((b) => mismatch(b));
+  main.innerHTML = `<div class="page"><p style="margin-bottom:16px"><a class="signal" href="#/settings">‹ Settings</a></p>
+    <h1 class="title">Check catalog matches</h1>
+    <p class="muted" style="max-width:720px;line-height:1.5">A book is listed when its catalog record names a different title or author from the one read on its spine. Fixing looks each one up again from the spine, matching title and author first and taking the Library of Congress number last. If no matching record is found, the wrong one is removed and the book keeps its spine title for you to identify. Books you've confirmed are never changed.</p>
+    <div style="margin:20px 0">${check.running ? `<p><span class="spinner"></span>&nbsp; Checking ${check.done} of ${check.total}…</p>`
+      : suspects.length ? `<button class="btn" data-act="fix-all">Fix ${suspects.length} book${suspects.length === 1 ? "" : "s"}</button>`
+      : `<p class="confirmed" style="font-size:14px">✔ Every record matches its spine.</p>`}</div>
+    ${check.results.length ? `<div class="label" style="margin:10px 0">Results</div><div class="rows" style="margin-bottom:24px">${check.results.map((r) => {
+      const b = state.records.book[r.uid]; if (!b) return "";
+      return `<div class="brow" data-open="${b.uid}">${spine(b, 20, 66)}<div class="meta"><div class="ti">${esc(b.title || "Unidentified spine")}</div>
+        <div class="au">was “${esc(r.was)}”</div><div class="cn" style="color:${r.fixed ? "var(--signal)" : "var(--yellow)"}">${r.fixed ? esc(b.lcCallNumber || "No call number yet") : "No matching record found; identify it by cover"}</div></div>${badge(address(b))}</div>`;
+    }).join("")}</div>` : ""}
+    ${suspects.length && !check.running ? `<div class="label" style="margin:10px 0">Records that don't match the spine</div><div class="rows">${suspects.map((b) =>
+      `<div class="brow" data-open="${b.uid}">${spine(b, 20, 66)}<div class="meta"><div class="ti">${esc(b.title)}</div><div class="au" style="color:var(--yellow)">${esc(mismatch(b))}</div></div>${badge(address(b))}</div>`).join("")}</div>` : ""}
+  </div>`;
+}
+async function fixAll() {
+  const list = books().filter((b) => mismatch(b));
+  Object.assign(check, { running: true, done: 0, total: list.length, results: [] }); render();
+  for (const b of list) {
+    try { const r = await repairFromSpine(b.uid); if (r) check.results.push(r); } catch (e) { toast(e.message); }
+    check.done++; if (route().name === "check") render();
+  }
+  check.running = false; render(); toast("Catalog check finished");
+}
+
+/* ============================================================
    Settings
    ============================================================ */
 function viewSettings(main) {
@@ -882,6 +964,7 @@ function viewSettings(main) {
           <dt>ROOMS</dt><dd>${rooms().length || 1}</dd><dt>BOOKCASES</dt><dd>${cases().length}</dd><dt>SERVER</dt><dd>${esc(location.host)}</dd>
           <dt>SYNC</dt><dd>${state.syncError ? `Offline (${esc(state.syncError)})` : state.lastSync ? `Last synced ${state.lastSync.toLocaleTimeString()}` : "—"}</dd>
           <dt>AI FEATURES</dt><dd>${state.health.claude ? "On" : "Off: the server has no Claude API key"}</dd></dl>
+        ${(() => { const n = books().filter((b) => mismatch(b)).length; return `<p style="margin-top:16px;font-size:14px">${n ? `<span style="color:var(--yellow)">${n} record${n === 1 ? "" : "s"} may not match the spine.</span>` : `<span class="confirmed">✔ All records match their spines.</span>`} <a class="signal" href="#/check">Check catalog matches ›</a></p>`; })()}
         <div class="actions" style="margin-top:18px"><button class="btn ghost" data-act="sync-now">Sync now</button><button class="btn ghost" data-act="export">Export catalog (JSON)</button></div></div>
       <div class="card"><div class="label" style="margin-bottom:10px">How sync works</div>
         <p class="muted" style="font-size:14px;line-height:1.55">This browser is connected to the library on your iPhone through your Shelfmark server. Scans saved on the iPhone appear here in seconds; confirmations and corrections made here appear on the iPhone the next time it syncs (when the app opens, and every minute while it's in use). If both change the same book, the most recent edit wins.</p>
@@ -1058,6 +1141,9 @@ document.addEventListener("click", (e) => {
     case "identify": return openIdentify(uid);
     case "delete": return confirmDelete(uid);
     case "verify": update("book", uid, { verified: !state.records.book[uid].verified }); return toast(state.records.book[uid].verified ? "Confirmed" : "Marked unconfirmed");
+    case "fix-all": return fixAll();
+    case "fix-one": t.disabled = true; t.textContent = "Looking up…";
+      return repairFromSpine(uid).then((r) => toast(r?.fixed ? "Record replaced" : "No matching record; identify it by cover")).catch((err) => toast(err.message));
     case "lookup": return relookup(uid, false);
     case "research": return relookup(uid, true);
     case "review-confirm": return reviewConfirm(uid);
