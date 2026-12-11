@@ -372,3 +372,55 @@ export async function lookup(clues, { deep = true } = {}) {
   if (!record.authors.length) record.authors = clues.authors;
   return normalizeRecord(record);
 }
+
+// MARK: Possible matches (for Identify)
+
+/**
+ * Possible books for what the user knows: an exact or partial title, author or editor, and any other
+ * details ("exhibition catalogue, Carnegie Museum of Art, 1990s"). Searches Google Books and Open
+ * Library by title and by free text, and, when that finds little or details were given, asks Claude
+ * to search the web. Returns up to 8 distinct editions, best first. The user picks one, and
+ * `lookup` then fetches its Library of Congress record.
+ */
+export async function findCandidates(clues, { deep = true } = {}) {
+  const title = String(clues.title || "").trim();
+  const authors = clues.authors || [];
+  const keywords = String(clues.keywords || "").trim();
+  const free = [title, ...authors, clues.publisher || "", keywords].filter(Boolean).join(" ");
+  if (!free) return [];
+
+  const searches = [googleBooks("", "", "", free), openLibrarySearch("", "", free)];
+  if (title) searches.push(googleBooks(title, authors[0] || "", "", null), openLibrarySearch(title, authors[0] || "", null));
+  if (clues.isbn) searches.push(googleBooks("", "", clues.isbn, null));
+  let found = (await Promise.all(searches)).flat().filter((c) => c.title);
+
+  const wanted = tokens(free);
+  const rank = (c) => {
+    const text = `${c.title} ${c.subtitle} ${c.authors.join(" ")} ${c.publisher} ${c.year}`;
+    const have = tokens(text);
+    let hit = 0; for (const w of wanted) if (have.has(w)) hit++;
+    let s = wanted.size ? hit / wanted.size : 0;
+    if (title) s += titleScore(title, `${c.title} ${c.subtitle}`);
+    if (authorsMatch(authors, c) === true) s += 0.4;
+    if (authorsMatch(authors, c) === false) s -= 0.4;
+    if (clues.isbn && c.isbn === clues.isbn) s += 1;
+    return s;
+  };
+  found = found.map((c) => ({ ...c, _score: rank(c) })).filter((c) => c._score > 0.25);
+
+  if (deep && (found.length < 3 || keywords)) {
+    try {
+      const { suggestBooks } = await import("./claude.js");
+      const ai = await suggestBooks({ title, authors, publisher: clues.publisher || "", keywords, isbn: clues.isbn || "" });
+      found.push(...ai.map((c) => ({ ...emptyRecord(), ...c, sources: ["Claude research (web)"], _score: rank({ ...emptyRecord(), ...c }) + 0.3 })));
+    } catch (e) { console.warn("suggest failed:", e.message); }
+  }
+
+  // One entry per edition (same title, year and publisher), best first.
+  const seen = new Map();
+  for (const c of found.sort((a, b) => b._score - a._score)) {
+    const key = [fold(c.title), String(c.year).slice(0, 4), fold(c.publisher).split(" ")[0]].join("|");
+    if (!seen.has(key)) seen.set(key, c);
+  }
+  return [...seen.values()].slice(0, 8).map(({ _score, ...c }) => normalizeRecord({ ...c, subjects: c.subjects || [], sources: c.sources || [] }));
+}

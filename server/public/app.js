@@ -1028,35 +1028,71 @@ function recordSummary(r) {
 function openIdentify(uid) {
   const b = state.records.book[uid]; if (!b) return;
   let record = null, typed = null;
-  modal(`<h3>Identify book</h3><p class="muted" style="font-size:13px">${esc(address(b))}${b.spineText ? ` · spine: “${esc(b.spineText)}”` : ""}</p>
+  modal(`<h3>Identify book</h3><p class="muted" style="font-size:13px">${esc(address(b))}</p>
+    ${b.title ? `<p class="muted" style="font-size:13px;margin-top:6px">Currently identified as “${esc(b.title)}”${b.authorsText ? ` by ${esc(b.authorsText)}` : ""}. This isn’t used in the search; choosing a new record replaces it entirely.</p>` : ""}
     <label class="drop" id="drop" style="display:block;margin-top:16px"><input type="file" id="cover" accept="image/*" hidden>
       <b>Upload a photo of the cover</b><br><span style="font-size:13px">or the title page, or the copyright page with the ISBN (best for identifying the edition). Drag a file here or click.</span></label>
-    ${b.title ? `<p class="muted" style="font-size:13px;margin-top:12px">Currently identified as “${esc(b.title)}”${b.authorsText ? ` by ${esc(b.authorsText)}` : ""}. This isn’t used in the search; choosing a new record replaces it entirely.</p>` : ""}
-    <form id="typed" style="margin-top:6px"><div class="label" style="margin-top:16px">Or type it in</div>
-      <div class="two"><div><label class="f">Title</label><input class="field" name="title" placeholder="e.g. The Vision Machine"></div>
-      <div><label class="f">Author(s)</label><input class="field" name="authors" placeholder="e.g. Paul Virilio"></div>
-      <div><label class="f">Publisher (optional)</label><input class="field" name="publisher" placeholder="Helps find the right edition"></div>
-      <div><label class="f">ISBN (optional)</label><input class="field" name="isbn" placeholder="From the copyright page or back cover"></div></div>
-      <div class="foot" style="justify-content:flex-start"><button class="btn ghost">Find catalog record</button></div></form>
-    <div id="idstatus" class="muted" style="font-size:13px;margin-top:10px"></div><div id="idresult"></div>
+    <form id="typed" style="margin-top:6px"><div class="label" style="margin-top:16px">Or describe it</div>
+      <div class="two"><div><label class="f">Title, or part of it</label><input class="field" name="title" placeholder="e.g. Renzo Piano Building Workshop"></div>
+      <div><label class="f">Author, editor or institution</label><input class="field" name="authors" placeholder="e.g. Carnegie Museum of Art"></div>
+      <div><label class="f">Publisher (optional)</label><input class="field" name="publisher"></div>
+      <div><label class="f">ISBN (optional)</label><input class="field" name="isbn"></div></div>
+      <label class="f">Other details (optional)</label><input class="field" name="keywords" placeholder="e.g. exhibition catalogue, 1990s, first edition, Italian text">
+      <div class="foot" style="justify-content:flex-start"><button class="btn ghost">Find possible matches</button></div></form>
+    <div id="idstatus" class="muted" style="font-size:13px;margin-top:10px"></div><div id="idlist"></div><div id="idresult"></div>
     <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn" id="use" disabled>Use this record</button></div>`, (m, close) => {
     const status = (t, spin) => { m.querySelector("#idstatus").innerHTML = (spin ? '<span class="spinner"></span>&nbsp; ' : "") + esc(t); };
+    const useBtn = m.querySelector("#use");
     const show = (r) => {
       record = r;
-      m.querySelector("#idresult").innerHTML = r ? recordSummary(r) : `<p class="muted" style="margin-top:12px">No catalog record found. You can still save the title and author you entered.</p>`;
-      const use = m.querySelector("#use"); use.disabled = !r && !typed?.title; use.textContent = r ? "Use this record" : "Save without a record";
+      m.querySelector("#idresult").innerHTML = r ? recordSummary(r) : "";
+      useBtn.disabled = !r && !typed?.title; useBtn.textContent = r ? "Use this record" : "Save what I typed";
     };
+    const form = m.querySelector("#typed");
+    const read = () => { const d = Object.fromEntries(new FormData(form).entries()); typed = d; return d; };
+
+    /** Search with what the user gave and list the possible books. */
+    const search = async () => {
+      const d = read();
+      if (!d.title && !d.authors && !d.keywords && !d.isbn) return;
+      show(null); m.querySelector("#idlist").innerHTML = "";
+      status(state.health.claude ? "Searching library catalogs, booksellers and the web…" : "Searching library catalogs…", true);
+      try {
+        const res = await api("/api/candidates", { method: "POST", body: { title: d.title, authors: d.authors.split(",").map((x) => x.trim()).filter(Boolean),
+          publisher: d.publisher, isbn: d.isbn.replace(/\D/g, ""), keywords: d.keywords } });
+        const list = res.candidates || [];
+        status(list.length ? "Choose the book you have:" : "Nothing found. Try fewer or different words, or save what you typed.");
+        m.querySelector("#idlist").innerHTML = list.length ? `<div class="rows" style="margin-top:6px">${list.map((c, i) => `
+          <div class="brow" data-cand="${i}" style="padding:10px 12px"><div class="meta"><div class="ti" style="font-size:14.5px">${esc([c.title, c.subtitle].filter(Boolean).join(" : "))}</div>
+          <div class="au">${esc([c.authors.join(", "), c.publisher, c.year].filter(Boolean).join(" · "))}</div>
+          ${c.isbn ? `<div class="cn">ISBN ${esc(c.isbn)}</div>` : ""}</div></div>`).join("")}</div>` : "";
+        m.querySelectorAll("[data-cand]").forEach((row) => row.addEventListener("click", () => choose(list[Number(row.dataset.cand)], row)));
+        useBtn.disabled = !d.title; useBtn.textContent = "Save what I typed";
+      } catch (e) { status(e.message); }
+    };
+
+    /** The user picked a book: fetch its Library of Congress record (verified), or use the match as found. */
+    const choose = async (c, row) => {
+      m.querySelectorAll("[data-cand]").forEach((r) => (r.style.outline = ""));
+      row.style.outline = "2px solid var(--signal)";
+      status("Getting the Library of Congress record for this book…", true);
+      try {
+        const res = await api("/api/lookup", { method: "POST", body: { title: c.title, authors: c.authors, publisher: c.publisher, isbn: c.isbn } });
+        const r = res.record || { ...c, sources: c.sources?.length ? c.sources : ["Google Books"] };
+        status(res.record?.lcCallNumber ? "Found the Library of Congress record." : "No Library of Congress record yet; you can still use this and look it up again later.");
+        show(r);
+      } catch (e) { status(e.message); show(c); }
+    };
+
     const upload = async (file) => {
       if (!file) return;
       status("Reading the cover… this can take up to a minute.", true);
       try {
         const res = await api("/api/identify-cover", { method: "POST", body: file, raw: true });
         const c = res.cover || {};
-        const form = m.querySelector("#typed");
         form.title.value = [c.title, c.subtitle].filter(Boolean).join(": "); form.authors.value = (c.authors || []).join(", ");
-        form.publisher.value = c.publisher || ""; form.isbn.value = c.isbn || "";
-        typed = { title: form.title.value, authors: form.authors.value, publisher: form.publisher.value, isbn: form.isbn.value };
-        status(c.notes || "Read the cover."); show(res.record);
+        form.publisher.value = c.publisher || ""; form.isbn.value = c.isbn || ""; form.keywords.value = [c.edition, c.year].filter(Boolean).join(", ");
+        await search();
       } catch (e) { status(e.message); }
     };
     m.querySelector("#cover").addEventListener("change", (e) => upload(e.target.files[0]));
@@ -1064,28 +1100,15 @@ function openIdentify(uid) {
     drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
     drop.addEventListener("dragleave", () => drop.classList.remove("over"));
     drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
-    m.querySelector("#typed").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const d = Object.fromEntries(new FormData(e.target).entries()); typed = d;
-      if (!d.title && !d.isbn) return;
-      status(state.health.claude ? "Searching the Library of Congress and other catalogs; researching online if needed…" : "Searching the Library of Congress and other catalogs…", true);
-      try {
-        const res = await api("/api/lookup", { method: "POST", body: { title: d.title, authors: d.authors.split(",").map((s) => s.trim()).filter(Boolean),
-          publisher: d.publisher, isbn: d.isbn.replace(/\D/g, "") } });   // nothing from the current record
-        status(res.record ? "Found a record." : ""); show(res.record);
-      } catch (err) { status(err.message); }
-    });
-    m.querySelector("#use").addEventListener("click", () => {
+    form.addEventListener("submit", (e) => { e.preventDefault(); search(); });
+    useBtn.addEventListener("click", () => {
       // Replace the earlier identification entirely, then mark it confirmed (the owner identified it).
-      const blank = { title: "", subtitle: "", authorsText: "", authorHeading: "", publisher: "", edition: "", publicationPlace: "", year: "",
-                      isbn: "", lccn: "", lcCallNumber: "", lcClass: "", callNumberSource: "", subjectsText: "", catalogSource: "", catalogURL: "" };
       if (record) {
-        const r = applyRecord({ ...b, ...blank }, record);
-        if (!r.authorsText && typed?.authors) r.authorsText = typed.authors;
-        update("book", uid, { ...blank, ...r, verified: true });
-      } else if (typed) {
-        update("book", uid, { ...blank, title: typed.title || "", authorsText: typed.authors || "", publisher: typed.publisher || "",
-                              isbn: (typed.isbn || "").replace(/\D/g, ""), catalogStatusRaw: typed.title ? "notFound" : "pending", verified: !!typed.title });
+        const r = applyRecord({ ...b, ...BLANK }, record);
+        update("book", uid, { ...BLANK, ...r, verified: true });
+      } else if (typed?.title) {
+        update("book", uid, { ...BLANK, title: typed.title, authorsText: typed.authors || "", publisher: typed.publisher || "",
+                              isbn: (typed.isbn || "").replace(/\D/g, ""), catalogStatusRaw: "notFound", verified: true });
       }
       close(); toast("Book updated");
     });

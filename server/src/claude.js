@@ -185,3 +185,48 @@ export async function researchBook(clues, partial = {}) {
   }
   return null;
 }
+
+// MARK: Suggesting possible books
+
+const suggestTool = {
+  name: "record_possible_books",
+  description: "Record the books that best fit the description, most likely first. Call this exactly once.",
+  strict: true,
+  input_schema: {
+    type: "object",
+    properties: {
+      books: { type: "array", items: { type: "object", properties: {
+        title: { type: "string" }, subtitle: { type: "string" },
+        authors: { type: "array", items: { type: "string" }, description: "Authors, or editors / the issuing institution for catalogues" },
+        publisher: { type: "string" }, year: { type: "string" }, isbn: { type: "string" }, notes: { type: "string" },
+      }, required: ["title", "subtitle", "authors", "publisher", "year", "isbn", "notes"], additionalProperties: false } },
+    },
+    required: ["books"],
+    additionalProperties: false,
+  },
+};
+
+/** Up to five real books that fit a partial description (useful for exhibition catalogues and the like). */
+export async function suggestBooks({ title, authors, publisher, keywords, isbn }) {
+  if (!claudeAvailable()) return [];
+  const desc = [title && `Title (may be partial): ${title}`, authors?.length && `Author/editor: ${authors.join("; ")}`,
+                publisher && `Publisher: ${publisher}`, isbn && `ISBN: ${isbn}`, keywords && `Other details: ${keywords}`].filter(Boolean).join("\n");
+  const messages = [{ role: "user", content: `A book in a private library, described by its owner:\n${desc}\n\nFind the real published books that fit, ` +
+    "using library catalogs (Library of Congress, WorldCat), publisher and museum sites, and booksellers. For exhibition catalogues, " +
+    "list the institution or editors as authors and include the exhibition year. Give exact titles as published. Up to five, most likely first; " +
+    "use notes for what distinguishes each (edition, exhibition venue, format). Never invent a book or an ISBN." }];
+  for (let i = 0; i < 3; i++) {
+    const message = await create({
+      max_tokens: 8000,
+      output_config: { effort: "medium" },
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 5 }, suggestTool],
+      tool_choice: { type: "auto" },
+      messages,
+    });
+    const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_possible_books");
+    if (call) return (call.input.books || []).slice(0, 5);
+    if (message.stop_reason !== "pause_turn") return [];
+    messages.splice(1, messages.length - 1, { role: "assistant", content: message.content });
+  }
+  return [];
+}

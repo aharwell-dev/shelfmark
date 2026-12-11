@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as store from "./db.js";
-import { lookup } from "./catalog.js";
+import { lookup, findCandidates } from "./catalog.js";
 import { askCatalog, readCover, claudeAvailable, ClaudeUnavailable } from "./claude.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -123,6 +123,15 @@ const routes = [
     const record = await lookup({ title: b.title, authors: b.authors || [], publisher: b.publisher, spineText: b.spineText,
                                   designNotes: b.designNotes, isbn: b.isbn }, { deep: b.deep !== false && claudeAvailable() });
     return { record };
+  }],
+
+  // Possible matches for what the user knows (title, author/editor, other details).
+  ["POST", /^\/api\/candidates$/, async (req) => {
+    auth(req);
+    const b = await readJSON(req);
+    const candidates = await findCandidates({ title: b.title, authors: b.authors || [], publisher: b.publisher, keywords: b.keywords,
+                                              isbn: b.isbn }, { deep: b.deep !== false && claudeAvailable() });
+    return { candidates };
   }],
 
   ["POST", /^\/api\/identify-cover$/, async (req) => {
