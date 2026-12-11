@@ -233,12 +233,15 @@ async function lcSRU(query, clues) {
   return best;
 }
 
-async function lcByLCCN(lccn) {
+async function lcByLCCN(lccn, clues) {
   const clean = lccn.replace(/\s/g, "");
   const t = await getText(`https://lccn.loc.gov/${clean}/mods`);
   const r = t ? parseMODS(t)[0] : null;
-  if (r) { r.lccn ||= clean; r.catalogURL = `https://lccn.loc.gov/${clean}`; }
-  return r || null;
+  if (!r) return null;
+  // An LCCN taken from another source can point at a different book; the title must agree.
+  if (clues.title && titleScore(clues.title, `${r.title} ${r.subtitle}`) < 0.3) return null;
+  r.lccn ||= clean; r.catalogURL = `https://lccn.loc.gov/${clean}`;
+  return r;
 }
 
 async function locSearch(title, author) {
@@ -277,7 +280,7 @@ export async function lookup(clues, { deep = true } = {}) {
   const lccns = cands.slice(0, 3).map((c) => c.lccn).filter(Boolean);
 
   let lc = null;
-  for (const l of lccns) if (!lc) lc = await lcByLCCN(l);
+  for (const l of lccns) if (!lc) lc = await lcByLCCN(l, clues);
   for (const i of isbns.slice(0, 3)) if (!lc) lc = await lcSRU(`bath.isbn=${i}`, clues);
   if (!lc && title) {
     let q = `dc.title="${title.replace(/"/g, "")}"`;
@@ -297,13 +300,19 @@ export async function lookup(clues, { deep = true } = {}) {
   if (deep && (!hasAuthoritativeCall(record) || !record.subjects.length)) {
     try {
       const researched = await researchBook(clues, record);
-      if (researched) {
+      if (researched && (!title || titleScore(title, `${researched.title} ${researched.subtitle}`) >= 0.3)) {
         const keep = hasAuthoritativeCall(record) ? { lcCallNumber: record.lcCallNumber, callNumberSource: record.callNumberSource } : {};
         record = { ...fillGaps(researched, record), ...keep };
       }
     } catch (e) { console.warn("research failed:", e.message); }
   }
 
+  // Final safeguard: never return a record for a different book than the one asked about.
+  if (title && record.title && titleScore(title, `${record.title} ${record.subtitle}`) < 0.3) {
+    const fallback = cands.find((c) => titleScore(title, `${c.title} ${c.subtitle}`) >= 0.3);
+    if (!fallback) return null;
+    record = { ...fallback, sources: [...fallback.sources] };
+  }
   if (!record.title && !record.lcCallNumber) return null;
   record.title ||= title;
   if (!record.authors.length) record.authors = clues.authors || [];

@@ -115,7 +115,7 @@ struct CatalogService {
 
         // 2. The LC catalog.
         var lc: CatalogRecord?
-        for lccn in lccns where lc == nil { lc = await lcByLCCN(lccn) }
+        for lccn in lccns where lc == nil { lc = await lcByLCCN(lccn, clues: clues) }
         for isbn in isbns.prefix(3) where lc == nil { lc = await lcSRU(query: "bath.isbn=\(isbn)", clues: clues) }
         if lc == nil, !title.isEmpty {
             let t = title.replacingOccurrences(of: "\"", with: "")
@@ -142,7 +142,8 @@ struct CatalogService {
 
         // 4. Claude research with web search.
         if deep, !record.hasAuthoritativeCallNumber || record.subjects.isEmpty,
-           let researched = try? await LibrarianService().research(clues, partial: record) {
+           let researched = try? await LibrarianService().research(clues, partial: record),
+           title.isEmpty || TextMatch.score(title, researched.title + " " + researched.subtitle) >= 0.3 {
             var merged = researched
             merged.fillGaps(from: record)
             // Keep an authoritative LC call number over anything proposed.
@@ -150,6 +151,11 @@ struct CatalogService {
             record = merged
         }
 
+        // Final safeguard: never return a record for a different book than the one asked about.
+        if !title.isEmpty, !record.title.isEmpty, TextMatch.score(title, record.title + " " + record.subtitle) < 0.3 {
+            guard let fallback = candidates.first(where: { TextMatch.score(title, $0.title + " " + $0.subtitle) >= 0.3 }) else { return nil }
+            record = fallback
+        }
         if record.title.isEmpty && record.lcCallNumber.isEmpty { return nil }
         if record.title.isEmpty { record.title = title }
         if record.authors.isEmpty { record.authors = clues.authors }
@@ -283,11 +289,13 @@ struct CatalogService {
     }
 
     /// LC permalink record by LCCN.
-    private func lcByLCCN(_ lccn: String) async -> CatalogRecord? {
+    private func lcByLCCN(_ lccn: String, clues: BookClues) async -> CatalogRecord? {
         let clean = lccn.replacingOccurrences(of: " ", with: "")
         guard let url = URL(string: "https://lccn.loc.gov/\(clean)/mods"),
               let data = await getData(url),
               var r = MODSParser.parse(data).first else { return nil }
+        // An LCCN taken from another source can point at a different book; the title must agree.
+        if !clues.title.isEmpty, TextMatch.score(clues.title, r.title + " " + r.subtitle) < 0.3 { return nil }
         if r.lccn.isEmpty { r.lccn = clean }
         r.sources = ["Library of Congress"]
         if !r.lcCallNumber.isEmpty { r.callNumberSource = "Library of Congress" }
