@@ -112,6 +112,26 @@ label.f { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 5
 .subj span { color: var(--signal); flex: 1; }
 .subj:hover span { text-decoration: underline; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.cnnote { font-size: 12.5px; margin-top: 12px; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font-size: 13px; padding: 4px 10px; border-radius: 14px; background: var(--raised); color: var(--signal); }
+.chip:hover { background: var(--signal-soft); }
+details.marc { margin-top: 18px; }
+details.marc summary, details.more summary { cursor: pointer; color: var(--signal); font-size: 13px; list-style: none; }
+details.marc summary::-webkit-details-marker, details.more summary::-webkit-details-marker { display: none; }
+details.marc summary::before, details.more summary::before { content: "› "; display: inline-block; transition: transform .15s; }
+details[open].marc summary::before, details[open].more summary::before { transform: rotate(90deg); }
+details.marc pre { font: 12px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; background: #141416; border-radius: 10px; padding: 12px 14px; margin-top: 10px; color: var(--muted); }
+details.more { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+label.check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-top: 8px; cursor: pointer; }
+label.check input { accent-color: var(--signal); }
+.opt { display: grid; grid-template-columns: auto 1fr auto; grid-template-areas: "r s n" "r s c"; gap: 0 10px; align-items: baseline;
+       padding: 9px 12px; border-radius: 10px; background: var(--panel); margin-bottom: 6px; cursor: pointer; border: 1px solid transparent; }
+.opt.on { border-color: rgba(255,90,31,.55); }
+.opt input { grid-area: r; accent-color: var(--signal); }
+.opt .os { grid-area: s; font-size: 14px; }
+.opt .mono { grid-area: n; font-size: 13px; font-weight: 700; text-align: right; }
+.opt .oc { grid-area: c; font-size: 11.5px; text-align: right; }
 .cropbox { position: relative; height: 230px; border-radius: 12px; overflow: hidden; background: #161618; }
 .cropbox img { position: absolute; }
 .hole { position: absolute; border: 3px solid var(--signal); border-radius: 4px; box-shadow: 0 0 0 3000px rgba(0,0,0,.55); pointer-events: none; }

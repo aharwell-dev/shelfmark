@@ -1,5 +1,7 @@
 // Shelfmark web companion. Plain JavaScript, no build step.
 // Data comes from the Shelfmark server, which syncs with the iPhone app.
+// MARC records and call-number rules are shared with the server (and match the iPhone app).
+import { normalizeCallNumber, buildRecord, marcText, normalizeAddedEntries, addedEntriesOf, shelfNeighbors, splitList } from "/marc.js";
 
 /* ============================================================
    State, persistence, API
@@ -138,6 +140,9 @@ function describe(b) {
   return `${c.name}${room ? ` in ${room}` : ""}, shelf ${s.number} from the top, book ${b.position} from the left`;
 }
 const subjectsOf = (b) => String(b.subjectsText || "").split("|").map((s) => s.trim()).filter(Boolean);
+const genresOf = (b) => splitList(b.genresText);
+/** Cataloged without an LC record: the owner accepted that none exists, or assigned the call number locally. */
+const catalogedLocally = (b) => !!(b.noLCRecord || b.callNumberLocal);
 const statusOf = (b) => b.catalogStatusRaw || "pending";
 const isUnidentified = (b) => !b.title || statusOf(b) === "pending";
 function drawingWidth(b) {
@@ -156,12 +161,6 @@ function surname(b) {
 }
 
 // LC conventions (same rules as the iPhone app and server)
-function normalizeCallNumber(raw) {
-  let s = String(raw || "").toUpperCase().trim().replace(/\s+/g, " ");
-  if (!s) return "";
-  s = s.replace(/^([A-Z]{1,3})\s+(\d)/, "$1$2").replace(/^([A-Z]{1,3}\d+(?:\.\d+)?)\s*\.?\s*([A-Z]\d)/, "$1.$2").replace(/\s\.([A-Z]\d)/g, " $1");
-  return s.trim();
-}
 const classLetters = (c) => (String(c || "").match(/^[A-Za-z]+/) || [""])[0].toUpperCase();
 function callSortKey(call) {
   const s = normalizeCallNumber(call); if (!s) return "~";
@@ -181,7 +180,8 @@ function labelLines(c) {
   return [m[1], m[2], m[3] || "", ...m[4].split(" ")].filter(Boolean);
 }
 const searchBlob = (b) => [b.title, b.subtitle, b.authorsText, b.authorHeading, b.spineText, b.publisher, b.edition, b.year,
-  b.isbn, b.lccn, b.lcCallNumber, b.subjectsText, address(b), b.notes].join(" ").toLowerCase();
+  b.isbn, b.lccn, b.lcCallNumber, b.subjectsText, address(b), b.notes, b.genresText, b.catalogNotes, b.tableOfContents, b.addedEntries,
+  b.physicalDescription, b.oclcNumber].join(" ").toLowerCase();
 
 // Matching (same rules as the iPhone app and server)
 const STOP = new Set(["the", "a", "an", "of", "and", "in", "on", "to", "for"]);
@@ -197,7 +197,7 @@ const splitNames = (s) => String(s || "").split(",").map((x) => x.trim()).filter
 
 /** Why a book's record looks like it's for a different book than its spine, or null. Confirmed books are trusted. */
 function mismatch(b) {
-  if (b.verified || !b.title || statusOf(b) === "pending") return null;
+  if (b.verified || b.noLCRecord || !b.title || statusOf(b) === "pending") return null;
   const rec = `${b.title} ${b.subtitle || ""}`;
   if (b.spineTitle) {
     if (titleScore(b.spineTitle, rec) < 0.5 && titleScore(b.title, b.spineTitle) < 0.5) return `Spine reads “${b.spineTitle}”`;
@@ -211,7 +211,10 @@ function mismatch(b) {
 }
 
 const BLANK = { title: "", subtitle: "", authorsText: "", authorHeading: "", publisher: "", edition: "", publicationPlace: "", year: "",
-                isbn: "", lccn: "", lcCallNumber: "", lcClass: "", callNumberSource: "", subjectsText: "", catalogSource: "", catalogURL: "" };
+                isbn: "", lccn: "", lcCallNumber: "", lcClass: "", callNumberSource: "", subjectsText: "", catalogSource: "", catalogURL: "",
+                physicalDescription: "", genresText: "", tableOfContents: "", catalogNotes: "", addedEntries: "", recordSource: "", oclcNumber: "",
+                callNumberLocal: false, callNumberBasis: "", noLCRecord: false };
+const LOCAL_CALL_FIELDS = ["lcCallNumber", "lcClass", "callNumberSource", "callNumberLocal", "callNumberBasis", "noLCRecord", "catalogStatusRaw"];
 
 /** Looks a book up again from its spine (title and author verified, LC last) and replaces its record. */
 async function repairFromSpine(uid) {
@@ -230,16 +233,31 @@ async function repairFromSpine(uid) {
   return { uid, was, fixed: false };
 }
 
-/** Applies a catalog record from the server to a book, the same way the iPhone app does. */
-function applyRecord(b, r) {
-  const authoritative = !!r.lcCallNumber && !/proposed/i.test(r.callNumberSource || "");
-  return {
+const isAuthoritative = (r) => !!r.lcCallNumber && !/proposed/i.test(r.callNumberSource || "");
+
+/**
+ * Applies a catalog record from the server to a book, the same way the iPhone app does. A locally assigned
+ * call number survives a record without an LC number, and also one with an LC number when `keepLocal` is set.
+ */
+function applyRecord(b, r, { keepLocal = false } = {}) {
+  const authoritative = isAuthoritative(r);
+  const out = {
     title: r.title || b.title, subtitle: r.subtitle || "", authorsText: r.authors?.length ? r.authors.join(", ") : b.authorsText,
     authorHeading: r.authorHeading || "", publisher: r.publisher || b.publisher, edition: r.edition || "", publicationPlace: r.place || "",
-    year: r.year || "", isbn: r.isbn || "", lccn: r.lccn || "", lcCallNumber: r.lcCallNumber || "", lcClass: classLetters(r.lcCallNumber),
+    year: r.year || "", isbn: r.isbn || "", lccn: r.lccn || "", lcCallNumber: normalizeCallNumber(r.lcCallNumber), lcClass: classLetters(r.lcCallNumber),
     callNumberSource: r.callNumberSource || "", subjectsText: (r.subjects || []).join(" | "), catalogSource: (r.sources || []).join(" + "),
     catalogURL: r.catalogURL || "", catalogStatusRaw: authoritative ? "matched" : "partial",
+    physicalDescription: r.physicalDescription || b.physicalDescription || "", genresText: r.genres?.length ? r.genres.join(" | ") : b.genresText || "",
+    tableOfContents: r.tableOfContents || b.tableOfContents || "", catalogNotes: r.catalogNotes?.length ? r.catalogNotes.join("\n") : b.catalogNotes || "",
+    addedEntries: r.addedEntries?.length ? r.addedEntries.join("\n") : b.addedEntries || "", oclcNumber: r.oclcNumber || b.oclcNumber || "",
+    recordSource: r.recordSource || b.recordSource || "",
   };
+  if (b.callNumberLocal && (keepLocal || !authoritative)) for (const k of LOCAL_CALL_FIELDS) out[k] = b[k] ?? BLANK[k] ?? "";
+  else if (authoritative) {
+    Object.assign(out, { callNumberLocal: false, callNumberBasis: "" });
+    if (r.callNumberSource === "Library of Congress") { out.recordSource = r.recordSource || "Library of Congress"; out.noLCRecord = false; }
+  }
+  return out;
 }
 
 /* ============================================================
@@ -268,7 +286,8 @@ function spine(b, w, h, { cls = "", title = true, author = true } = {}) {
 }
 const statusDot = (b) => {
   const s = statusOf(b);
-  const t = { matched: "LC record", partial: "Partial record", notFound: "No LC record", pending: "Not cataloged" }[s] || s;
+  const t = catalogedLocally(b) && s !== "pending" ? "Cataloged without LC record"
+    : { matched: "LC record", partial: "Partial record", notFound: "No LC record", pending: "Not cataloged" }[s] || s;
   return `<span class="status ${s}"><i></i>${t}</span>`;
 };
 function toast(msg) {
@@ -327,13 +346,13 @@ function render() {
   }
   renderSide(r.name);
   const main = $(".main");
-  const views = { catalog: viewCatalog, book: viewBook, subjects: viewSubjects, subject: viewSubject, finder: viewFinder,
+  const views = { catalog: viewCatalog, book: viewBook, subjects: viewSubjects, subject: viewSubject, genre: viewGenre, finder: viewFinder,
                   bookcase: viewBookcase, review: viewReview, settings: viewSettings, check: viewCheck };
   (views[r.name] || viewCatalog)(main, r.arg);
 }
 
 function renderSide(name) {
-  const top = { book: "catalog", subject: "subjects", bookcase: "finder", check: "settings" }[name] || name;
+  const top = { book: "catalog", subject: "subjects", genre: "subjects", bookcase: "finder", check: "settings" }[name] || name;
   const items = [["catalog", "Catalog"], ["finder", "Finder"], ["subjects", "Subjects"], ["review", "Review"], ["settings", "Settings"]];
   $(".side").innerHTML = `
     <div class="brand">Shelf<span>mark</span></div>
@@ -539,7 +558,7 @@ function viewBook(main, uid) {
       <p>${esc(mismatch(b))}, but the record is for “${esc(b.title)}”.</p>
       <div class="actions"><button class="btn" data-act="fix-one" data-uid="${b.uid}">Look up from spine</button><button class="btn ghost" data-act="identify" data-uid="${b.uid}">Identify</button>
       <button class="btn ghost" data-act="verify" data-uid="${b.uid}">The record is correct</button></div></div>` :
-      isUnidentified(b) || statusOf(b) === "notFound" ? `<div class="warn" style="margin-bottom:20px"><b>${b.title ? "No catalog record found" : "This spine wasn't identified"}</b>
+      !catalogedLocally(b) && (isUnidentified(b) || statusOf(b) === "notFound") ? `<div class="warn" style="margin-bottom:20px"><b>${b.title ? "No catalog record found" : "This spine wasn't identified"}</b>
       <p>Upload a photo of the cover, title page or copyright page, or type the title and author.</p>
       <button class="btn" data-act="identify" data-uid="${b.uid}">Identify this book</button></div>` : ""}
     <div class="grid2">
@@ -549,17 +568,23 @@ function viewBook(main, uid) {
           <div class="lcstack">${b.lcCallNumber ? labelLines(b.lcCallNumber).map((l) => `<div>${esc(l)}</div>`).join("") : '<span class="muted">—</span>'}</div>
           <div class="entry">${b.authorHeading ? `<b>${esc(b.authorHeading)}</b><br>` : ""}${titleStmt}${imprint ? `<br>${esc(imprint)}` : ""}</div>
         </div>
-        ${b.callNumberSource ? `<p style="font-size:12.5px;margin-top:12px;color:${/proposed/i.test(b.callNumberSource) ? "var(--yellow)" : "var(--muted)"}">Call number: ${esc(b.callNumberSource)}</p>` : ""}
-        <dl class="kv">${[["ISBN", b.isbn], ["LCCN", b.lccn], ["SOURCES", b.catalogSource]].filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+        ${callNumberNote(b)}
+        <dl class="kv">${[["SOURCE", b.recordSource], ["OCLC", b.oclcNumber], ["ISBN", b.isbn], ["LCCN", b.lccn], ["DESCRIPTION", b.physicalDescription],
+          ["NOTES", splitLines(b.catalogNotes)], ["CONTENTS", b.tableOfContents],
+          ["OTHER NAMES", addedEntriesOf(b).map((e) => [e.heading, e.relator].filter(Boolean).join(", "))], ["FOUND VIA", b.catalogSource]]
+          .filter(([, v]) => v?.length).map(([k, v]) => `<dt>${k}</dt><dd>${Array.isArray(v) ? v.map(esc).join("<br>") : esc(v)}</dd>`).join("")}</dl>
         ${b.catalogURL ? `<p style="margin-top:10px"><a class="signal" target="_blank" rel="noopener" href="${esc(b.catalogURL)}">View source record ↗</a></p>` : ""}
         ${subjects.length ? `<div class="label" style="margin:18px 0 4px">Subjects</div>${subjects.map((s, i) => `<a class="subj" href="#/subject/${encodeURIComponent(s)}"><i>${i + 1}.</i><span>${esc(s)}</span><em class="muted">›</em></a>`).join("")}` : ""}
+        ${genresOf(b).length ? `<div class="label" style="margin:16px 0 8px">Genre</div><div class="chips">${genresOf(b).map((g) => `<a class="chip" href="#/genre/${encodeURIComponent(g)}">${esc(g)}</a>`).join("")}</div>` : ""}
+        ${canAcceptNoLC(b) ? `<div style="margin-top:18px"><button class="btn ghost small" data-act="accept-nolc" data-uid="${b.uid}">Accept — no LC record exists</button></div>` : ""}
+        <details class="marc"><summary>MARC view</summary><pre>${esc(marcText(buildRecord(b)))}</pre></details>
       </div>
       <div style="display:grid;gap:18px">
         ${p ? `<div><div class="label" style="margin-bottom:8px">As photographed</div>${cropHTML(b, 230)}</div>` : ""}
         ${b.spineText || b.graphicNotes ? `<div class="card"><div class="label" style="margin-bottom:8px">Read from the spine</div>
           ${b.spineText ? `<p style="font-style:italic">“${esc(b.spineText)}”</p>` : ""}${b.graphicNotes ? `<p class="muted" style="margin-top:6px;font-size:14px">${esc(b.graphicNotes)}</p>` : ""}
           <p class="mono muted" style="font-size:11px;margin-top:8px">Identification confidence ${Math.round((b.confidence || 0) * 100)}%</p></div>` : ""}
-        ${b.notes ? `<div class="card"><div class="label" style="margin-bottom:6px">Notes</div><p style="white-space:pre-wrap">${esc(b.notes)}</p></div>` : ""}
+        ${b.notes ? `<div class="card"><div class="label" style="margin-bottom:6px">Your notes</div><p style="white-space:pre-wrap">${esc(b.notes)}</p></div>` : ""}
         <div class="actions">
           <button class="btn ghost" data-act="lookup" data-uid="${b.uid}" ${b.title ? "" : "disabled"}>↻ Look up again</button>
           <button class="btn ghost" data-act="research" data-uid="${b.uid}" ${b.title && state.health.claude ? "" : "disabled"}>◍ Research online</button>
@@ -571,6 +596,18 @@ function viewBook(main, uid) {
     </div></div>`;
   hydratePhotos(main);
 }
+
+const splitLines = (s) => String(s || "").split("\n").map((x) => x.trim()).filter(Boolean);
+/** "LC" or "Assigned locally" (with how it was reached) under the call number; other sources as before. */
+function callNumberNote(b) {
+  if (!b.lcCallNumber) return "";
+  if (b.callNumberLocal) return `<p class="cnnote">Assigned locally${b.callNumberBasis ? ` <span class="muted">· ${esc(b.callNumberBasis)}</span>` : ""}</p>`;
+  if (b.callNumberSource === "Library of Congress") return `<p class="cnnote">LC</p>`;
+  return b.callNumberSource ? `<p class="cnnote" style="color:${/proposed/i.test(b.callNumberSource) ? "var(--yellow)" : "var(--muted)"}">Call number: ${esc(b.callNumberSource)}</p>` : "";
+}
+/** Identified, without an LC call number, and not already accepted or numbered locally. */
+const canAcceptNoLC = (b) => !!b.title && statusOf(b) !== "pending" && (!b.lcCallNumber || b.callNumberSource !== "Library of Congress")
+  && !b.noLCRecord && !b.callNumberLocal;
 
 /** The spine cut from its shelf photo, with neighbours dimmed. */
 function cropHTML(b, height) {
@@ -588,17 +625,24 @@ function cropHTML(b, height) {
    Subjects
    ============================================================ */
 function viewSubjects(main) {
-  const counts = {};
-  for (const b of books()) for (const s of subjectsOf(b)) counts[s] = (counts[s] || 0) + 1;
+  const counts = {}, gcounts = {};
+  for (const b of books()) {
+    for (const s of subjectsOf(b)) counts[s] = (counts[s] || 0) + 1;
+    for (const g of genresOf(b)) gcounts[g] = (gcounts[g] || 0) + 1;
+  }
   const headings = Object.keys(counts).sort((a, b) => a.localeCompare(b));
+  const genres = Object.keys(gcounts).sort((a, b) => a.localeCompare(b));
   main.innerHTML = `<div class="page"><h1 class="title">Subjects</h1>
     <form class="search" onsubmit="return false">${icon.search}<input id="sf" placeholder="Filter ${headings.length} subject headings"></form>
     <div id="slist" style="margin-top:16px"></div></div>`;
+  const rows = (list, route, n) => `<div class="card" style="padding:6px 18px">${list.map((h) =>
+    `<a class="subj" href="#/${route}/${encodeURIComponent(h)}"><span>${esc(h)}</span><em class="mono muted" style="font-size:12px">${n[h]}</em></a>`).join("")}</div>`;
   const draw = (f = "") => {
     const list = headings.filter((h) => h.toLowerCase().includes(f.toLowerCase()));
-    $("#slist").innerHTML = list.length ? `<div class="card" style="padding:6px 18px">${list.map((h) =>
-      `<a class="subj" href="#/subject/${encodeURIComponent(h)}"><span>${esc(h)}</span><em class="mono muted" style="font-size:12px">${counts[h]}</em></a>`).join("")}</div>`
-      : `<p class="muted">${headings.length ? "No headings match." : "Subject headings appear as books are matched to Library of Congress records."}</p>`;
+    const glist = genres.filter((h) => h.toLowerCase().includes(f.toLowerCase()));
+    $("#slist").innerHTML = (list.length ? rows(list, "subject", counts)
+      : `<p class="muted">${headings.length ? "No headings match." : "Subject headings appear as books are matched to Library of Congress records."}</p>`)
+      + (glist.length ? `<div class="label" style="margin:24px 0 10px">Genres</div>${rows(glist, "genre", gcounts)}` : "");
   };
   draw(); $("#sf").addEventListener("input", (e) => draw(e.target.value));
 }
@@ -613,6 +657,15 @@ function viewSubject(main, heading) {
     <div class="label" style="margin-bottom:10px">${exact.length} book${exact.length === 1 ? "" : "s"}</div>
     <div class="rows">${sorted(exact).map((b) => bookRow(b)).join("")}</div>
     ${related.length ? `<div class="label" style="margin:24px 0 10px">Also under “${esc(heading.split(" -- ")[0])}”</div><div class="rows">${sorted(related).map((b) => bookRow(b)).join("")}</div>` : ""}</div>`;
+}
+
+function viewGenre(main, genre) {
+  const list = books().filter((b) => genresOf(b).some((g) => g.toLowerCase() === genre.toLowerCase()))
+    .sort((a, b) => cmp(callSortKey(a.lcCallNumber), callSortKey(b.lcCallNumber)));
+  main.innerHTML = `<div class="page"><p style="margin-bottom:16px"><a class="signal" href="javascript:history.back()">‹ Back</a></p>
+    <div class="label" style="margin-bottom:4px">Genre</div><h1 class="title">${esc(genre)}</h1>
+    <div class="label" style="margin-bottom:10px">${list.length} book${list.length === 1 ? "" : "s"}</div>
+    <div class="rows">${list.map((b) => bookRow(b)).join("")}</div></div>`;
 }
 
 /* ============================================================
@@ -965,7 +1018,11 @@ function viewSettings(main) {
           <dt>SYNC</dt><dd>${state.syncError ? `Offline (${esc(state.syncError)})` : state.lastSync ? `Last synced ${state.lastSync.toLocaleTimeString()}` : "—"}</dd>
           <dt>AI FEATURES</dt><dd>${state.health.claude ? "On" : "Off: the server has no Claude API key"}</dd></dl>
         ${(() => { const n = books().filter((b) => mismatch(b)).length; return `<p style="margin-top:16px;font-size:14px">${n ? `<span style="color:var(--yellow)">${n} record${n === 1 ? "" : "s"} may not match the spine.</span>` : `<span class="confirmed">✔ All records match their spines.</span>`} <a class="signal" href="#/check">Check catalog matches ›</a></p>`; })()}
-        <div class="actions" style="margin-top:18px"><button class="btn ghost" data-act="sync-now">Sync now</button><button class="btn ghost" data-act="export">Export catalog (JSON)</button></div></div>
+        <div class="actions" style="margin-top:18px"><button class="btn ghost" data-act="sync-now">Sync now</button><button class="btn ghost" data-act="export">Export catalog (JSON)</button></div>
+        <div class="label" style="margin:18px 0 8px">Library records</div>
+        <div class="actions"><button class="btn ghost small" data-act="export-marc" data-format="mrc">MARC records (.mrc)</button>
+          <button class="btn ghost small" data-act="export-marc" data-format="marcxml">MARCXML</button>
+          <button class="btn ghost small" data-act="export-marc" data-format="mods">MODS</button></div></div>
       <div class="card"><div class="label" style="margin-bottom:10px">How sync works</div>
         <p class="muted" style="font-size:14px;line-height:1.55">This browser is connected to the library on your iPhone through your Shelfmark server. Scans saved on the iPhone appear here in seconds; confirmations and corrections made here appear on the iPhone the next time it syncs (when the app opens, and every minute while it's in use). If both change the same book, the most recent edit wins.</p>
         <p class="muted" style="font-size:14px;line-height:1.55;margin-top:10px">To connect another browser, open Shelfmark on the iPhone, go to Settings › Web companion, and tap Sign in a browser.</p>
@@ -976,45 +1033,148 @@ function viewSettings(main) {
 /* ============================================================
    Modals: edit, identify, delete
    ============================================================ */
+/** Opens a modal above any already open (the Assign sheet opens over the editor); Escape closes the top one. */
 function modal(html, onMount) {
   const root = $("#modal-root");
-  root.innerHTML = `<div class="backdrop"><div class="modal">${html}</div></div>`;
-  const close = () => { root.innerHTML = ""; document.removeEventListener("keydown", esc_); };
-  const esc_ = (e) => { if (e.key === "Escape") close(); };
+  const back = document.createElement("div");
+  back.className = "backdrop";
+  back.innerHTML = `<div class="modal">${html}</div>`;
+  root.appendChild(back);
+  const close = () => { back.remove(); document.removeEventListener("keydown", esc_); };
+  const esc_ = (e) => { if (e.key === "Escape" && root.lastElementChild === back) { e.stopImmediatePropagation(); close(); } };
   document.addEventListener("keydown", esc_);
-  root.querySelector(".backdrop").addEventListener("mousedown", (e) => { if (e.target.classList.contains("backdrop")) close(); });
-  root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", close));
-  onMount?.(root.querySelector(".modal"), close);
+  back.addEventListener("mousedown", (e) => { if (e.target === back) close(); });
+  back.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", close));
+  onMount?.(back.querySelector(".modal"), close);
   return close;
 }
 
 function openEditor(uid) {
   const b = state.records.book[uid]; if (!b) return;
   const f = (k, label, ph = "") => `<label class="f">${label}</label><input class="field" name="${k}" value="${esc(b[k] || "")}" placeholder="${esc(ph)}">`;
+  const t = (k, label, rows, value, ph = "") => `<label class="f">${label}</label><textarea class="field" name="${k}" rows="${rows}" placeholder="${esc(ph)}">${esc(value || "")}</textarea>`;
   modal(`<h3>Edit book</h3><p class="muted" style="font-size:13px">${esc(address(b))}</p>
     <form id="edit">
       ${f("title", "Title")}${f("subtitle", "Subtitle")}
       <div class="two">${f("authorsText", "Authors (display form)")}${f("authorHeading", "Main entry", "Jacobs, Jane, 1916-2006")}</div>
       <div class="two">${f("edition", "Edition", "1st ed.")}${f("publicationPlace", "Place of publication")}</div>
       <div class="two">${f("publisher", "Publisher")}${f("year", "Year")}</div>
-      <div class="two">${f("lcCallNumber", "LC call number", "HT167.J3 1961")}${f("isbn", "ISBN")}</div>
+      ${f("physicalDescription", "Description", "e.g. 24 pages : illustrations ; 38 cm")}
+      <div class="two"><div>${f("lcCallNumber", "LC call number", "HT167.J3 1961")}
+        <label class="check"><input type="checkbox" name="callNumberLocal" ${b.callNumberLocal ? "checked" : ""}> Assigned locally</label></div>
+        <div>${f("isbn", "ISBN")}</div></div>
       ${f("lccn", "LCCN")}
-      <label class="f">Subjects (one per line; subdivisions with --)</label><textarea class="field" name="subjects" rows="4">${esc(subjectsOf(b).join("\n"))}</textarea>
-      <label class="f">Notes</label><textarea class="field" name="notes" rows="2" placeholder="Condition, provenance, loans…">${esc(b.notes || "")}</textarea>
+      ${t("subjects", "Subjects (one per line; subdivisions with --)", 4, subjectsOf(b).join("\n"))}
+      ${f("genresText", "Genre (separate with |)", "Exhibition catalogs")}
+      <p style="margin-top:12px"><button type="button" class="btn ghost small" id="assign">Assign call number</button></p>
+      <details class="more"><summary>More cataloging detail</summary>
+        ${t("addedEntries", "Other names and roles (one per line, “Heading — role”)", 3, b.addedEntries, "Byard, Paul Spencer — author of introduction")}
+        ${t("catalogNotes", "Catalog notes (one per line)", 2, b.catalogNotes)}
+        ${t("tableOfContents", "Contents", 2, b.tableOfContents, "Introduction / Paul S. Byard -- Time and place / Peter Buchanan")}
+        <div class="two"><div><label class="f">Record source</label><input class="field" name="recordSource" list="record-sources" value="${esc(b.recordSource || "")}">
+          <datalist id="record-sources">${["Library of Congress", "Avery Library (Columbia)", "WorldCat", "Other library", "Publisher", "From the item"].map((x) => `<option value="${x}">`).join("")}</datalist></div>
+          <div>${f("oclcNumber", "OCLC number")}</div></div>
+      </details>
+      ${t("notes", "Your notes: condition, provenance, loans…", 2, b.notes)}
       <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn">Save</button></div>
     </form>`, (m, close) => {
-    m.querySelector("#edit").addEventListener("submit", (e) => {
+    const form = m.querySelector("#edit");
+    m.querySelector("#assign").addEventListener("click", () => {
+      // The sheet works from what's in the editor now, and fills its result back in.
+      const d = Object.fromEntries(new FormData(form).entries());
+      const draft = { title: d.title.trim(), subtitle: d.subtitle.trim(), year: d.year.trim(), authorHeading: d.authorHeading.trim(),
+        subjectsText: normalizeSubjects(d.subjects.split(/\n|\|/)).join(" | "), genresText: splitList(d.genresText).join(" | ") };
+      openAssign(uid, { draft, onDone: (p) => {
+        form.lcCallNumber.value = p.lcCallNumber; form.callNumberLocal.checked = true;
+        form.subjects.value = subjectsOf(p).join("\n");
+        if (p.recordSource) form.recordSource.value = p.recordSource;
+      } });
+    });
+    form.addEventListener("submit", (e) => {
       e.preventDefault();
       const d = Object.fromEntries(new FormData(e.target).entries());
       const call = normalizeCallNumber(d.lcCallNumber);
+      const local = !!d.callNumberLocal;
       const patch = { title: d.title.trim(), subtitle: d.subtitle.trim(), authorsText: d.authorsText.trim(), authorHeading: d.authorHeading.trim(),
         edition: d.edition.trim(), publicationPlace: d.publicationPlace.trim(), publisher: d.publisher.trim(), year: d.year.trim(),
         lcCallNumber: call, lcClass: classLetters(call), isbn: d.isbn.replace(/[^0-9Xx]/g, ""), lccn: d.lccn.replace(/\s/g, ""),
-        subjectsText: normalizeSubjects(d.subjects.split(/\n|\|/)).join(" | "), notes: d.notes };
-      if (call && call !== b.lcCallNumber && !b.callNumberSource) patch.callNumberSource = "Entered by hand";
+        subjectsText: normalizeSubjects(d.subjects.split(/\n|\|/)).join(" | "), notes: d.notes,
+        physicalDescription: d.physicalDescription.trim(), genresText: splitList(d.genresText).join(" | "),
+        addedEntries: normalizeAddedEntries(d.addedEntries), catalogNotes: splitLines(d.catalogNotes).join("\n"),
+        tableOfContents: d.tableOfContents.trim(), recordSource: d.recordSource.trim(), oclcNumber: d.oclcNumber.replace(/\D/g, ""),
+        callNumberLocal: local };
+      if (local) patch.callNumberSource = "Assigned locally";
+      else if (b.callNumberLocal) Object.assign(patch, { callNumberSource: call ? "Entered by hand" : "", callNumberBasis: "" });
+      else if (call && call !== b.lcCallNumber && !b.callNumberSource) patch.callNumberSource = "Entered by hand";
       if (call) patch.catalogStatusRaw = "matched";
       update("book", uid, patch); close(); toast("Saved");
     });
+  });
+}
+
+/**
+ * Assign call number: one option per subject with the number its LC (and library) precedent suggests,
+ * the shelf neighbors of the chosen number, and an editable number. `accept` records that no LC record exists.
+ */
+function openAssign(uid, { accept = false, draft = null, onDone = null } = {}) {
+  const b0 = state.records.book[uid]; if (!b0) return;
+  const book = { ...clean(b0), uid, ...(draft || {}) };
+  let options = [], sel = -1, basis = "";
+  modal(`<h3>Assign call number</h3><p class="muted" style="font-size:13px">${esc([book.title, book.subtitle].filter(Boolean).join(" : "))}</p>
+    <div class="label" style="margin-top:16px">Main subject</div>
+    <div id="opts" style="margin-top:6px"><p class="muted" style="font-size:13.5px"><span class="spinner"></span>&nbsp; Searching Library of Congress records for each subject…</p></div>
+    <div class="label" style="margin-top:16px">Shelf neighbors</div>
+    <p id="nbrs" class="muted" style="font-size:13.5px;margin-top:6px">—</p>
+    <label class="f">Call number</label><input class="field mono" id="callno" placeholder="e.g. NA1123.P47 A4 1992" autocomplete="off">
+    <p id="basis" class="muted" style="font-size:12.5px;margin-top:6px;min-height:16px"></p>
+    <div class="foot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn" id="confirm" disabled>Confirm</button></div>`, (m, close) => {
+    const input = m.querySelector("#callno"), confirmBtn = m.querySelector("#confirm");
+    const short = (o) => o.source === "lc" ? `${o.lcCount} LC record${o.lcCount === 1 ? "" : "s"}` : o.source === "local" ? `${o.localCount} in your library`
+      : o.source === "suggested" ? "suggested" : "no number found";
+    const refresh = () => {
+      const call = normalizeCallNumber(input.value);
+      confirmBtn.disabled = !call;
+      m.querySelector("#basis").textContent = call ? basis : "";
+      if (!call) { m.querySelector("#nbrs").textContent = "—"; return; }
+      const { before, after } = shelfNeighbors(call, uid, books());
+      const name = (x) => `${shortTitle(x.title)} (${x.lcCallNumber})`;
+      m.querySelector("#nbrs").innerHTML = `Between <b>${esc(before ? name(before) : "the start of your catalog")}</b> and <b>${esc(after ? name(after) : "the end of your catalog")}</b>`;
+    };
+    const choose = (i) => {
+      sel = i; const o = options[i];
+      if (o) { input.value = o.number || ""; basis = o.number ? o.basis : ""; }
+      m.querySelectorAll("[data-opt]").forEach((r) => r.classList.toggle("on", Number(r.dataset.opt) === i));
+      refresh();
+    };
+    const draw = (note = "") => {
+      m.querySelector("#opts").innerHTML = (note ? `<p class="warn" style="font-size:13px;padding:10px 12px;margin-bottom:8px">${esc(note)}</p>` : "")
+        + (options.length ? options.map((o, i) => `<label class="opt" data-opt="${i}"><input type="radio" name="opt" ${i === sel ? "checked" : ""}>
+          <span class="os"><i>${esc(o.subject)}</i></span><span class="mono signal">${o.number ? `→ ${esc(o.number)}` : ""}</span><span class="muted oc">${esc(short(o))}</span></label>`).join("")
+        : `<p class="muted" style="font-size:13.5px">This book has no subjects or main entry to base a number on. Type one below.</p>`);
+      m.querySelectorAll("[data-opt]").forEach((r) => r.addEventListener("change", () => choose(Number(r.dataset.opt))));
+    };
+    input.addEventListener("input", () => { basis = "Entered by hand"; refresh(); });
+    confirmBtn.addEventListener("click", () => {
+      const call = normalizeCallNumber(input.value); if (!call) return;
+      const chosen = options[sel]?.subject;
+      const subjects = subjectsOf(book);
+      if (chosen && subjects.includes(chosen)) subjects.splice(subjects.indexOf(chosen), 1), subjects.unshift(chosen);
+      const patch = { lcCallNumber: call, lcClass: classLetters(call), callNumberLocal: true, callNumberSource: "Assigned locally",
+                      callNumberBasis: basis || "Entered by hand", subjectsText: subjects.join(" | "), verified: true };
+      if (accept) Object.assign(patch, { noLCRecord: true, catalogStatusRaw: "matched" });
+      if (!book.recordSource) patch.recordSource = "From the item";
+      update("book", uid, patch); close(); toast("Call number assigned");
+      onDone?.(patch);
+    });
+    api("/api/call-number-options", { method: "POST", body: { book } })
+      .then((r) => { options = r.options || []; draw(); if (options.length) choose(r.proposed ?? 0); })
+      .catch((e) => {
+        const subjects = subjectsOf(book).slice(0, 5);
+        options = (subjects.length ? subjects : book.authorHeading ? [book.authorHeading] : [])
+          .map((s) => ({ subject: s, number: "", basis: "", source: "none" }));
+        draw(`Couldn't search for precedent (${e.message}). Type a call number.`);
+        if (options.length) choose(0);
+      });
   });
 }
 
@@ -1136,9 +1296,31 @@ async function relookup(uid, deep) {
   try {
     const res = await api("/api/lookup", { method: "POST", body: { title: b.title, authors: String(b.authorsText || "").split(",").map((s) => s.trim()).filter(Boolean),
       publisher: b.publisher, spineText: b.spineText, designNotes: b.graphicNotes, isbn: b.isbn, deep } });
-    if (res.record) { update("book", uid, applyRecord(b, res.record)); toast("Catalog record updated"); }
+    const r = res.record;
+    if (r && b.callNumberLocal && isAuthoritative(r) && r.callNumberSource === "Library of Congress" && normalizeCallNumber(r.lcCallNumber) !== b.lcCallNumber) {
+      // The owner decides whether LC's number replaces the one they assigned.
+      modal(`<h3>Library of Congress record found</h3><p style="margin-top:8px">The Library of Congress now has a record: <b class="mono signal">${esc(normalizeCallNumber(r.lcCallNumber))}</b>. Replace your locally assigned number?</p>
+        <div class="foot"><button class="btn ghost" id="keep">Keep mine</button><button class="btn" id="replace">Replace</button></div>`, (m, close) => {
+        m.querySelector("#keep").addEventListener("click", () => { update("book", uid, applyRecord(b, r, { keepLocal: true })); close(); toast("Record updated; your call number kept"); });
+        m.querySelector("#replace").addEventListener("click", () => { update("book", uid, applyRecord(b, r)); close(); toast("Catalog record updated"); });
+      });
+      if ($("#lookup-msg")) $("#lookup-msg").textContent = "";
+    }
+    else if (r) { update("book", uid, applyRecord(b, r)); toast("Catalog record updated"); }
     else { if (!b.lcCallNumber) update("book", uid, { catalogStatusRaw: "notFound" }); if ($("#lookup-msg")) $("#lookup-msg").textContent = "No catalog record found."; }
   } catch (e) { if ($("#lookup-msg")) $("#lookup-msg").textContent = e.message; }
+}
+
+/** Downloads the catalog as MARC (ISO 2709), MARCXML or MODS from the server. */
+async function exportRecords(format, btn) {
+  btn.disabled = true;
+  try {
+    const blob = await api(`/api/export?format=${encodeURIComponent(format)}`);
+    const ext = { mrc: "mrc", marcxml: "xml", mods: "mods.xml" }[format];
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `shelfmark-${new Date().toISOString().slice(0, 10)}.${ext}` });
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  } catch (e) { toast(e.message); }
+  btn.disabled = false;
 }
 
 /* ============================================================
@@ -1167,6 +1349,8 @@ document.addEventListener("click", (e) => {
     case "fix-all": return fixAll();
     case "fix-one": t.disabled = true; t.textContent = "Looking up…";
       return repairFromSpine(uid).then((r) => toast(r?.fixed ? "Record replaced" : "No matching record; identify it by cover")).catch((err) => toast(err.message));
+    case "accept-nolc": return openAssign(uid, { accept: true });
+    case "export-marc": return exportRecords(t.dataset.format, t);
     case "lookup": return relookup(uid, false);
     case "research": return relookup(uid, true);
     case "review-confirm": return reviewConfirm(uid);

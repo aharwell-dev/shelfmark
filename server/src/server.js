@@ -7,9 +7,13 @@ import { fileURLToPath } from "node:url";
 import * as store from "./db.js";
 import { lookup, findCandidates } from "./catalog.js";
 import { askCatalog, readCover, claudeAvailable, ClaudeUnavailable } from "./claude.js";
+import { callNumberOptions } from "./callnumber.js";
+import { buildRecord, toISO2709, toMARCXML, toMODS, callSortKey } from "./marc.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(here, "..", "public");
+// Shared with the web companion, so both build identical MARC records.
+const SHARED = { "/marc.js": path.join(here, "marc.js") };
 const PORT = Number(process.env.PORT || 8787);
 const SIGNUP_CODE = process.env.SIGNUP_CODE || "";
 const MAX_BODY = 25 * 1024 * 1024;
@@ -147,6 +151,31 @@ const routes = [
     return { cover, record };
   }],
 
+  // Options for a locally assigned call number: one per subject, from LC and library precedent.
+  ["POST", /^\/api\/call-number-options$/, async (req) => {
+    const a = auth(req);
+    const { book } = await readJSON(req);
+    if (!book || typeof book !== "object") throw Object.assign(new Error("No book given"), { status: 400 });
+    return callNumberOptions(book, store.snapshot(a.libraryId).book);
+  }],
+
+  // The catalog as MARC 21 (ISO 2709 or MARCXML) or MODS, in call-number order.
+  ["GET", /^\/api\/export$/, async (req, m, res) => {
+    const a = auth(req);
+    const format = new URL(req.url, "http://x").searchParams.get("format") || "mrc";
+    if (!["mrc", "marcxml", "mods"].includes(format)) throw Object.assign(new Error("Unknown export format"), { status: 400 });
+    const books = store.snapshot(a.libraryId).book.filter((b) => b.title)
+      .sort((x, y) => (callSortKey(x.lcCallNumber) < callSortKey(y.lcCallNumber) ? -1 : callSortKey(x.lcCallNumber) > callSortKey(y.lcCallNumber) ? 1 : 0));
+    const now = new Date();
+    const date = now.toISOString().slice(0, 10);
+    const [body, type, ext] = format === "mrc" ? [Buffer.from(toISO2709(books.map((b) => buildRecord(b, { now })))), "application/marc", "mrc"]
+      : format === "marcxml" ? [Buffer.from(toMARCXML(books.map((b) => buildRecord(b, { now }))), "utf8"), "application/marcxml+xml; charset=utf-8", "xml"]
+      : [Buffer.from(toMODS(books), "utf8"), "application/mods+xml; charset=utf-8", "mods.xml"];
+    send(res, 200, body, { "Content-Type": type, "Content-Disposition": `attachment; filename="shelfmark-${date}.${ext}"`,
+                           "Access-Control-Expose-Headers": "Content-Disposition" });
+    return undefined;
+  }],
+
   ["POST", /^\/api\/ask$/, async (req) => {
     const a = auth(req);
     const { query } = await readJSON(req);
@@ -161,6 +190,10 @@ const routes = [
 
 function serveStatic(req, res) {
   const url = new URL(req.url, "http://x");
+  if (SHARED[url.pathname]) {
+    res.writeHead(200, { "Content-Type": MIME[".js"], "Cache-Control": "no-cache" });
+    return fs.createReadStream(SHARED[url.pathname]).pipe(res);
+  }
   let p = path.normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "");
   let file = path.join(PUBLIC_DIR, p);
   if (!file.startsWith(PUBLIC_DIR)) return send(res, 403, { error: "Forbidden" });

@@ -7,15 +7,8 @@ const UA = { "User-Agent": "Shelfmark/0.2 (personal library cataloging app)" };
 
 // MARK: LC conventions
 
-/** "HT167 .J3 1961" → "HT167.J3 1961": class + number, first cutter joined with a period, then spaces. */
-export function normalizeCallNumber(raw) {
-  let s = String(raw || "").toUpperCase().trim().replace(/\s+/g, " ");
-  if (!s) return "";
-  s = s.replace(/^([A-Z]{1,3})\s+(\d)/, "$1$2");
-  s = s.replace(/^([A-Z]{1,3}\d+(?:\.\d+)?)\s*\.?\s*([A-Z]\d)/, "$1.$2");
-  s = s.replace(/\s\.([A-Z]\d)/g, " $1");
-  return s.trim();
-}
+import { normalizeCallNumber } from "./marc.js";
+export { normalizeCallNumber };
 
 export function classLetters(call) {
   return (String(call || "").trim().match(/^[A-Za-z]+/) || [""])[0].toUpperCase();
@@ -71,16 +64,25 @@ export function normalizeRecord(r) {
   r.isbn = String(r.isbn || "").replace(/-/g, "").trim();
   r.lccn = String(r.lccn || "").replace(/\s/g, "");
   r.lcClass = classLetters(r.lcCallNumber);
+  r.oclcNumber = String(r.oclcNumber || "").replace(/\D/g, "");
+  for (const k of TEXT_FIELDS) r[k] = String(r[k] || "").trim();
+  for (const k of LIST_FIELDS) r[k] = (r[k] || []).map((x) => String(x).trim()).filter(Boolean);
+  r.genres = [...new Set(r.genres.map((g) => g.replace(/\.$/, "")))];
   return r;
 }
 
 const emptyRecord = () => ({ title: "", subtitle: "", authors: [], authorHeading: "", edition: "", place: "", publisher: "",
-  year: "", isbn: "", lccn: "", lcCallNumber: "", callNumberSource: "", subjects: [], sources: [], catalogURL: "" });
+  year: "", isbn: "", lccn: "", lcCallNumber: "", callNumberSource: "", subjects: [], sources: [], catalogURL: "",
+  physicalDescription: "", genres: [], tableOfContents: "", catalogNotes: [], addedEntries: [], recordSource: "", oclcNumber: "" });
+
+const TEXT_FIELDS = ["physicalDescription", "tableOfContents", "recordSource", "oclcNumber"];
+const LIST_FIELDS = ["genres", "catalogNotes", "addedEntries"];
 
 function fillGaps(r, o) {
-  for (const k of ["title", "subtitle", "authorHeading", "edition", "place", "publisher", "year", "isbn", "lccn", "catalogURL"]) if (!r[k]) r[k] = o[k] || "";
+  for (const k of ["title", "subtitle", "authorHeading", "edition", "place", "publisher", "year", "isbn", "lccn", "catalogURL", ...TEXT_FIELDS]) if (!r[k]) r[k] = o[k] || "";
   if (!r.authors?.length) r.authors = o.authors || [];
   if (!r.subjects?.length) r.subjects = o.subjects || [];
+  for (const k of LIST_FIELDS) if (!r[k]?.length) r[k] = o[k] || [];
   if (!r.lcCallNumber && o.lcCallNumber) { r.lcCallNumber = o.lcCallNumber; r.callNumberSource = o.callNumberSource; }
   for (const s of o.sources || []) if (!r.sources.includes(s)) r.sources.push(s);
   return r;
@@ -214,20 +216,59 @@ function findMods(node, out = []) {
   return out;
 }
 
+const RELATOR_CODES = { aut: "author", edt: "editor", ill: "illustrator", trl: "translator", pht: "photographer", ctb: "contributor",
+  isb: "issuing body", his: "host institution", aui: "author of introduction" };
+
+/** A MODS name as an LC heading: "Buchanan, Peter, 1942-" (personal) or "Parent. Subordinate" (corporate). */
+function modsNameParts(n) {
+  const parts = arr(n.namePart);
+  const typed = (t) => parts.filter((p) => typeof p === "object" && p["@type"] === t).map(txt).filter(Boolean);
+  const plain = parts.filter((p) => typeof p !== "object" || !p["@type"]).map(txt).filter(Boolean);
+  const date = typed("date")[0] || "";
+  const corporate = n["@type"] === "corporate" || n["@type"] === "conference";
+  let base;
+  if (typed("family").length) base = [typed("family").join(" "), typed("given").join(" ")].filter(Boolean).join(", ");
+  else base = corporate ? plain.map((p) => p.replace(/\.$/, "")).join(". ") : [...plain, ...typed("given")].join(" ");
+  base = base.replace(/[\s,]+$/, "");
+  const terms = typed("termsOfAddress").join(" ");
+  if (terms) base = `${base}, ${terms}`;
+  if (!corporate) base = base.replace(/\.$/, "");
+  return { base, heading: date ? `${base}, ${date}` : base, corporate };
+}
+
+function modsRole(n) {
+  const terms = arr(n.role).flatMap((r) => arr(r.roleTerm));
+  const text = terms.find((t) => typeof t !== "object" || t["@type"] !== "code");
+  if (text && txt(text)) return txt(text).replace(/[.,;\s]+$/, "");
+  const code = terms.find((t) => typeof t === "object" && t["@type"] === "code");
+  return RELATOR_CODES[txt(code).toLowerCase()] || "";
+}
+
 export function parseMODS(xmlText) {
   let doc; try { doc = xml.parse(xmlText); } catch { return []; }
   return findMods(doc).map((m) => {
-    const r = { ...emptyRecord() };
+    const r = { ...emptyRecord(), genres: [], catalogNotes: [], addedEntries: [] };
     const ti = arr(m.titleInfo).find((t) => !t["@type"]) || arr(m.titleInfo)[0] || {};
     r.title = `${txt(ti.nonSort)}${txt(ti.nonSort) && !txt(ti.nonSort).endsWith(" ") ? " " : ""}${txt(ti.title)}`.trim();
     r.subtitle = txt(ti.subTitle);
-    for (const n of arr(m.name)) {
-      const parts = arr(n.namePart);
-      const base = parts.filter((p) => typeof p !== "object" || p["@type"] !== "date").map(txt).join(" ").replace(/[\s,.]+$/, "");
-      const date = txt(parts.find((p) => typeof p === "object" && p["@type"] === "date"));
-      if (!base) continue;
-      if (n["@usage"] === "primary" || !r.authorHeading) r.authorHeading = date ? `${base}, ${date}` : base;
-      r.authors.push(nameDisplay(base));
+    const names = arr(m.name).map((n) => ({ n, ...modsNameParts(n) })).filter((x) => x.base);
+    let primary = names.findIndex((x) => x.n["@usage"] === "primary");
+    if (primary < 0 && names.length) primary = 0;
+    names.forEach((x, i) => {
+      if (i === primary) r.authorHeading = x.heading;
+      else { const role = modsRole(x.n); r.addedEntries.push(role ? `${x.heading} — ${role}` : x.heading); }
+      r.authors.push(x.corporate ? x.base : nameDisplay(x.base));
+    });
+    for (const p of arr(m.physicalDescription)) for (const e of arr(p.extent)) if (txt(e)) r.physicalDescription = r.physicalDescription ? `${r.physicalDescription} ; ${txt(e)}` : txt(e);
+    for (const n of arr(m.note)) {
+      if (typeof n === "object" && n["@type"] === "statement of responsibility") continue;
+      if (txt(n)) r.catalogNotes.push(txt(n));
+    }
+    r.tableOfContents = arr(m.tableOfContents).map(txt).filter(Boolean).join(" -- ");
+    for (const g of arr(m.genre)) if (typeof g === "object" && g["@authority"] === "lcgft" && txt(g)) r.genres.push(txt(g).replace(/\.$/, ""));
+    for (const id of arr(m.identifier)) if (typeof id === "object" && id["@type"] === "oclc" && !r.oclcNumber) r.oclcNumber = txt(id).replace(/\D/g, "");
+    for (const ri of arr(m.recordInfo)) for (const id of arr(ri.recordIdentifier)) {
+      if (!r.oclcNumber && typeof id === "object" && /ocolc/i.test(id["@source"] || "")) r.oclcNumber = txt(id).replace(/\D/g, "");
     }
     for (const o of arr(m.originInfo)) {
       if (!r.edition) r.edition = txt(arr(o.edition)[0]);
@@ -241,6 +282,8 @@ export function parseMODS(xmlText) {
       const auth = s["@authority"] || "";
       if (auth && auth !== "lcsh") continue;
       const parts = [];
+      for (const n of arr(s.name)) { const h = modsNameParts(n).heading; if (h) parts.push(h); }
+      for (const t of arr(s.titleInfo)) if (txt(t.title)) parts.push(txt(t.title));
       for (const key of ["topic", "geographic", "temporal", "genre"]) arr(s[key]).forEach((x) => txt(x) && parts.push(txt(x)));
       if (parts.length) r.subjects.push(parts.join(" -- "));
     }
@@ -252,6 +295,7 @@ export function parseMODS(xmlText) {
       if (id["@type"] === "lccn" && !r.lccn) r.lccn = txt(id);
     }
     r.sources = ["Library of Congress"];
+    r.recordSource = "Library of Congress";
     if (r.lccn) r.catalogURL = `https://lccn.loc.gov/${r.lccn.replace(/\s/g, "")}`;
     return r;
   });
@@ -348,6 +392,9 @@ export async function lookup(clues, { deep = true } = {}) {
     if (lc.lccn) record.lccn = lc.lccn;
     if (lc.catalogURL) record.catalogURL = lc.catalogURL;
     for (const k of ["edition", "place", "publisher", "year"]) if (!record[k]) record[k] = lc[k];
+    for (const k of TEXT_FIELDS) if (lc[k]) record[k] = lc[k];
+    for (const k of LIST_FIELDS) if (lc[k]?.length) record[k] = lc[k];
+    record.recordSource = "Library of Congress";
     if (!record.sources.includes("Library of Congress")) record.sources.push("Library of Congress");
   }
   if (!hasAuthoritativeCall(record)) for (const i of isbns.slice(0, 3)) {
@@ -423,4 +470,21 @@ export async function findCandidates(clues, { deep = true } = {}) {
     if (!seen.has(key)) seen.set(key, c);
   }
   return [...seen.values()].slice(0, 8).map(({ _score, ...c }) => normalizeRecord({ ...c, subjects: c.subjects || [], sources: c.sources || [] }));
+}
+
+// MARK: Subject precedent (for locally assigned call numbers)
+
+/**
+ * LC records catalogued under a subject's main heading that carry an LC call number:
+ * [{ call, subjects, genres }]. `fetchText` can be replaced in tests.
+ */
+export async function subjectPrecedent(mainHeading, { fetchText = getText } = {}) {
+  const heading = String(mainHeading || "").trim();
+  if (!heading) return [];
+  const p = new URLSearchParams({ version: "1.1", operation: "searchRetrieve", query: `dc.subject="${heading.replace(/(["\\])/g, "\\$1")}"`,
+                                  maximumRecords: "50", recordSchema: "mods" });
+  const t = await fetchText(`http://lx2.loc.gov:210/lcdb?${p}`);
+  if (!t) return [];
+  return parseMODS(t).filter((r) => r.lcCallNumber)
+    .map((r) => ({ call: normalizeCallNumber(r.lcCallNumber), subjects: r.subjects, genres: r.genres }));
 }

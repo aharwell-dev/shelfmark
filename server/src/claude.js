@@ -98,22 +98,31 @@ export async function readCover(base64, mediaType) {
 
 const LIBRARIAN = `You are a professional cataloger at the Library of Congress. Given clues read from a book's spine (or cover) \
 in a private library, find the authoritative bibliographic record for the exact edition on the shelf and record it with the \
-record_catalog_entry tool.
+record_catalog_entry tool. Describe it following RDA and Library of Congress practice.
 
 Research order:
 1. The Library of Congress catalog (catalog.loc.gov, lccn.loc.gov). Prefer its LC call number (MARC 050), subject headings \
 (LCSH, 650/651), main entry (100) and edition (250).
-2. WorldCat and other national or university library catalogs, including records that carry an LC call number assigned by another library.
+2. When the Library of Congress has no record (common for exhibition catalogs, pamphlets and ephemera): Avery Library's catalog \
+(Columbia University Libraries, CLIO), WorldCat, other national or research library catalogs, and the publisher's or museum's own \
+publication list.
 3. The publisher's Cataloging-in-Publication data (often shown on publisher or Google Books pages).
 4. Open Library, Google Books and booksellers (including Amazon listings that appear in search results) for ISBN, edition statement, publisher and date.
+
+Report in record_source where the description came from: "Library of Congress", "Avery Library (Columbia)", "WorldCat", \
+"Other library", "Publisher" or "From the item". Give the OCLC number when you find one (digits only). Record the full description \
+when available: physical description as in MARC 300 ("24 pages : illustrations ; 38 cm"), general notes (500), the contents note \
+(505, titles and responsibility separated by " -- "), genre/form terms from LCGFT (e.g. "Exhibition catalogs"), and the other \
+contributors and bodies (700/710) in LC name-authority form with RDA relator terms (e.g. "author of introduction", "issuing body", \
+"host institution", "editor", "photographer").
 
 Identify the edition: use the publisher, series design, colors and typography described on the spine to choose among editions. \
 Give the ISBN of that edition when it can be determined.
 
 Follow LC conventions exactly:
-- Call number as displayed in the LC catalog from MARC 050, e.g. "HT167.J3 1961" or "PS3545.H16 Z46 1990". Never invent one \
-silently. If no catalog provides a call number, construct one from the LC Classification schedules and Cutter table and set \
-call_number_source to "Proposed (LC-style)".
+- Call number as displayed in the LC catalog from MARC 050, e.g. "HT167.J3 1961" or "PS3545.H16 Z46 1990". Never invent an LC \
+call number: if no catalog provides one, leave lc_call_number empty and set call_number_source to "None" (the owner's app assigns \
+a local number itself).
 - Subject headings in LCSH form with " -- " between subdivisions, e.g. "City planning -- United States".
 - author_heading in LC name-authority form, e.g. "Jacobs, Jane, 1916-2006".
 - Never fabricate an ISBN or LCCN; leave a field empty if you cannot verify it.
@@ -131,11 +140,17 @@ const recordTool = {
       edition: { type: "string" }, place: { type: "string" }, publisher: { type: "string" }, year: { type: "string" },
       isbn: { type: "string" }, lccn: { type: "string" }, lc_call_number: { type: "string" },
       call_number_source: { type: "string", enum: ["Library of Congress", "WorldCat", "Other library catalog", "Publisher CIP",
-                                                     "Open Library", "Proposed (LC-style)", "None"] },
+                                                     "Open Library", "None"] },
       subjects: { type: "array", items: { type: "string" } }, catalog_url: { type: "string" }, confidence: { type: "number" },
+      physical_description: { type: "string" }, notes: { type: "array", items: { type: "string" } }, contents: { type: "string" },
+      genres: { type: "array", items: { type: "string" } },
+      added_entries: { type: "array", items: { type: "object", properties: { heading: { type: "string" }, relator: { type: "string" } },
+                                               required: ["heading", "relator"], additionalProperties: false } },
+      record_source: { type: "string" }, oclc_number: { type: "string" },
     },
     required: ["found", "title", "subtitle", "authors", "author_heading", "edition", "place", "publisher", "year", "isbn",
-               "lccn", "lc_call_number", "call_number_source", "subjects", "catalog_url", "confidence"],
+               "lccn", "lc_call_number", "call_number_source", "subjects", "catalog_url", "confidence", "physical_description",
+               "notes", "contents", "genres", "added_entries", "record_source", "oclc_number"],
     additionalProperties: false,
   },
 };
@@ -177,6 +192,9 @@ export async function researchBook(clues, partial = {}) {
         place: x.place, publisher: x.publisher, year: x.year, isbn: x.isbn, lccn: x.lccn,
         lcCallNumber: source === "None" ? "" : x.lc_call_number, callNumberSource: source === "None" ? "" : source,
         subjects: x.subjects || [], catalogURL: x.catalog_url, sources: ["Claude research (web)"],
+        physicalDescription: x.physical_description || "", catalogNotes: x.notes || [], tableOfContents: x.contents || "",
+        genres: x.genres || [], addedEntries: (x.added_entries || []).filter((e) => e.heading).map((e) => (e.relator ? `${e.heading} — ${e.relator}` : e.heading)),
+        recordSource: x.record_source || "", oclcNumber: String(x.oclc_number || "").replace(/\D/g, ""),
       };
     }
     if (message.stop_reason !== "pause_turn") return null;
@@ -225,6 +243,58 @@ export async function suggestBooks({ title, authors, publisher, keywords, isbn }
     });
     const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_possible_books");
     if (call) return (call.input.books || []).slice(0, 5);
+    if (message.stop_reason !== "pause_turn") return [];
+    messages.splice(1, messages.length - 1, { role: "assistant", content: message.content });
+  }
+  return [];
+}
+
+// MARK: Class numbers without precedent
+
+const classTool = {
+  name: "record_class_numbers",
+  description: "Record an LC class number for each subject heading. Call this exactly once.",
+  strict: true,
+  input_schema: {
+    type: "object",
+    properties: {
+      numbers: { type: "array", items: { type: "object", properties: {
+        subject: { type: "string" },
+        classNumber: { type: "string", description: "LC class letters and number, optionally with a first cutter, e.g. \"NA680\" or \"NA1123.P47\"; empty if none fits" },
+        rationale: { type: "string" },
+      }, required: ["subject", "classNumber", "rationale"], additionalProperties: false } },
+    },
+    required: ["numbers"],
+    additionalProperties: false,
+  },
+};
+
+/**
+ * For subject headings with no LC precedent, the class number (and, for a person or body with its own
+ * cutter in the schedules, the first cutter) a Library of Congress cataloger would use.
+ * Returns [{ subject, classNumber, rationale }].
+ */
+export async function suggestClassNumbers(book, subjects) {
+  if (!claudeAvailable() || !subjects.length) return [];
+  const desc = [`Title: ${[book.title, book.subtitle].filter(Boolean).join(" : ")}`, book.authorHeading && `Main entry: ${book.authorHeading}`,
+    book.authorsText && `Statement of responsibility: ${book.authorsText}`, book.publisher && `Publisher: ${book.publisher}`,
+    book.year && `Year: ${book.year}`, book.genresText && `Genre/form: ${book.genresText}`].filter(Boolean).join("\n");
+  const messages = [{ role: "user", content: `A book in a private library has no Library of Congress record:\n${desc}\n\n` +
+    `For each of these subject headings, give the LC Classification number a Library of Congress cataloger would use if that ` +
+    `heading were the main subject, from the current LC Classification schedules (Classification Web, the LC schedules PDFs, ` +
+    `and records for comparable books). Give only the class letters and number, plus the first cutter when the schedule provides ` +
+    `one for the person, body or place (e.g. "NA1123.P47" for an architect). Do not add the work's own cutter or a date. ` +
+    `Leave classNumber empty if you cannot determine one.\n\n${subjects.map((s) => `- ${s}`).join("\n")}` }];
+  for (let i = 0; i < 3; i++) {
+    const message = await create({
+      max_tokens: 4000,
+      output_config: { effort: "low" },
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 4 }, classTool],
+      tool_choice: { type: "auto" },
+      messages,
+    });
+    const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_class_numbers");
+    if (call) return call.input.numbers || [];
     if (message.stop_reason !== "pause_turn") return [];
     messages.splice(1, messages.length - 1, { role: "assistant", content: message.content });
   }

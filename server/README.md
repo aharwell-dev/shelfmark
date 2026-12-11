@@ -64,3 +64,5 @@ Back up the data volume like any other important files. It holds every library's
 | POST | `/api/lookup` | Catalog lookup: `{title, authors, publisher, isbn, spineText, designNotes, deep}` |
 | POST | `/api/identify-cover` | Identify a book from a cover photo (image body) |
 | POST | `/api/ask` | Natural-language catalog search: `{query}` |
+| POST | `/api/call-number-options` | Options for a locally assigned call number: `{book}` returns `{options, proposed}` |
+| GET | `/api/export?format=mrc\|marcxml\|mods` | The catalog as MARC 21 (ISO 2709), MARCXML or MODS |
