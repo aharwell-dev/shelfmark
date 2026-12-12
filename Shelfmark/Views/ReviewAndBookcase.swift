@@ -29,7 +29,7 @@ struct ReviewModeView: View {
                     let book = books[min(index, books.count - 1)]
                     header
                     ShelfStrip(books: books, current: min(index, books.count - 1)) { index = $0 }
-                        .frame(height: 46)
+                        .frame(maxHeight: 110)
                         .padding(.horizontal)
                     ScrollView {
                         VStack(spacing: 16) {
@@ -258,24 +258,34 @@ private struct ShelfStrip: View {
     let current: Int
     let select: (Int) -> Void
 
+    private var shelf: Shelf? { books.first?.shelf }
+
     var body: some View {
+        let layout = BookcaseLayout(shelves: shelf.map { [$0] } ?? [])
         GeometryReader { geo in
-            let total: CGFloat = CGFloat(max(books.reduce(0.0) { $0 + $1.drawingWidth }, 0.001))
-            HStack(alignment: .bottom, spacing: 0) {
-                ForEach(Array(books.enumerated()), id: \.element.id) { i, b in
-                    SpineSwatch(colorHex: b.colorHex, accentHex: b.accentColorHex, title: b.shortTitle,
-                                width: max(geo.size.width * CGFloat(b.drawingWidth) / total, 2),
-                                height: geo.size.height * (i == current ? 1 : 0.75), minFont: 3)
+            // The shelf as photographed, scaled as a whole: full width, at the shelf's own proportions.
+            let size = layout.shelfSize(fitting: geo.size)
+            let indices = Dictionary(books.enumerated().map { ($0.element.persistentModelID, $0.offset) },
+                                     uniquingKeysWith: { first, _ in first })
+            ZStack(alignment: .bottomLeading) {
+                ForEach(shelf.map { layout.spines(on: $0) } ?? []) { placed in
+                    let i = indices[placed.id] ?? -1
+                    let frame = placed.frame(shelfWidth: size.width, shelfHeight: size.height)
+                    SpineSwatch(colorHex: placed.book.colorHex, accentHex: placed.book.accentColorHex,
+                                title: placed.book.shortTitle, width: frame.width, height: frame.height, minFont: 3)
                         .overlay(alignment: .top) {
-                            if b.verified { Circle().fill(.green).frame(width: 4, height: 4).padding(.top, 2) }
+                            if placed.book.verified { Circle().fill(.green).frame(width: 4, height: 4).padding(.top, 2) }
                         }
                         .overlay { if i == current { Rectangle().stroke(Theme.signal, lineWidth: 2) } }
                         .opacity(i == current ? 1 : 0.6)
-                        .onTapGesture { select(i) }
+                        .onTapGesture { if i >= 0 { select(i) } }
+                        .offset(x: frame.minX)
                 }
             }
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .frame(width: size.width, height: size.height, alignment: .bottomLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
+        .aspectRatio(1 / max(layout.heightRatio, 0.01), contentMode: .fit)
     }
 }
 
@@ -301,10 +311,14 @@ struct BookcaseFullView: View {
     var body: some View {
         NavigationStack {
             GeometryReader { geo in
+                // Books sit where they are in the shelf photos; every shelf of the case is drawn the same height.
+                let layout = BookcaseLayout(bookcase: bookcase)
+                let width = (geo.size.width - 60) * z
+                let shelfHeight = layout.shelfHeight(forWidth: width)
                 ZoomableScrollView(zoom: $zoom, minZoom: 1, maxZoom: 6) { _ in
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(bookcase.orderedShelves) { shelf in
-                            shelfRow(shelf, width: (geo.size.width - 60) * z)
+                            shelfRow(shelf, width: width, layout: layout, shelfHeight: shelfHeight)
                         }
                     }
                     .padding(10)
@@ -364,13 +378,8 @@ struct BookcaseFullView: View {
         if let reason = shelfEditBlockedReason(shelf, queue: queue, deleting: true) { refusal = reason } else { deleting = shelf }
     }
 
-    private func shelfRow(_ shelf: Shelf, width: CGFloat) -> some View {
+    private func shelfRow(_ shelf: Shelf, width: CGFloat, layout: BookcaseLayout, shelfHeight: CGFloat) -> some View {
         let books = shelf.orderedBooks
-        let total = max(books.reduce(0) { $0 + $1.drawingWidth }, 0.001)
-        // Scale so a full shelf fills the case; keep a sparse shelf's books at a natural width.
-        let scale = min(width / total, 60 * z / 0.08)
-        let shelfHeight = 170 * z
-        let tallest = books.map { $0.boxY1 - $0.boxY0 }.max() ?? 1
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
@@ -402,18 +411,17 @@ struct BookcaseFullView: View {
                     Text("not scanned").font(Theme.mono(11)).foregroundStyle(Theme.inkMuted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                HStack(alignment: .bottom, spacing: 0) {
-                    ForEach(books) { b in
-                        let relH = tallest > 0 ? (b.boxY1 - b.boxY0) / tallest : 1
-                        SpineSwatch(colorHex: b.colorHex, accentHex: b.accentColorHex,
-                                    title: b.shortTitle, author: b.authorSurname,
-                                    width: max(CGFloat(b.drawingWidth) * scale, 3),
-                                    height: shelfHeight * CGFloat(0.68 + 0.3 * relH))
-                            .overlay(alignment: .top) {
-                                if b.verified { Circle().fill(.green).frame(width: 5, height: 5).padding(.top, 3) }
-                            }
-                            .onTapGesture { inspected = b }
-                    }
+                ForEach(layout.spines(on: shelf)) { placed in
+                    let b = placed.book
+                    let frame = placed.frame(shelfWidth: width, shelfHeight: shelfHeight)
+                    SpineSwatch(colorHex: b.colorHex, accentHex: b.accentColorHex,
+                                title: b.shortTitle, author: b.authorSurname,
+                                width: frame.width, height: frame.height)
+                        .overlay(alignment: .top) {
+                            if b.verified { Circle().fill(.green).frame(width: 5, height: 5).padding(.top, 3) }
+                        }
+                        .onTapGesture { inspected = b }
+                        .offset(x: frame.minX)
                 }
             }
             .frame(width: width, height: shelfHeight)

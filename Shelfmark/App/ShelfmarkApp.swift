@@ -50,8 +50,8 @@ struct LibraryHost: View {
 /// App-wide navigation: lets any screen jump to the finding aid with a book highlighted.
 @Observable
 final class Router {
-    enum Tab: Hashable { case catalog, scan, finder, settings }
-    var tab: Tab = .catalog
+    enum Tab: Hashable { case library, catalog, scan, finder, settings }
+    var tab: Tab = .library
     var highlighted: Book?
     /// Shelf being reviewed one book at a time (presented full screen from anywhere).
     var reviewShelf: Shelf?
@@ -65,7 +65,7 @@ final class Router {
 
     /// Clears everything that points into the current library (used when switching libraries).
     func reset() {
-        tab = .catalog
+        tab = .library
         highlighted = nil
         reviewShelf = nil
         fullBookcase = nil
@@ -81,6 +81,9 @@ struct RootView: View {
     var body: some View {
         @Bindable var router = router
         TabView(selection: $router.tab) {
+            LibraryMapView()
+                .tabItem { Label("Library", systemImage: "map") }
+                .tag(Router.Tab.library)
             CatalogView()
                 .tabItem { Label("Catalog", systemImage: "books.vertical.fill") }
                 .tag(Router.Tab.catalog)

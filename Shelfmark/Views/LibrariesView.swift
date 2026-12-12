@@ -141,6 +141,38 @@ struct LibrariesView: View {
     }
 }
 
+/// The library switcher's menu: every library (a checkmark on the open one), then New Library and
+/// Manage Libraries. Shared by the Catalog's title menu and the Library tab's selector. Switching
+/// goes through `LibraryManager.open`, so it is refused while scans are in progress.
+struct LibraryMenuItems: View {
+    let libraries: LibraryManager
+    @Binding var creating: Bool
+    @Binding var managing: Bool
+
+    var body: some View {
+        ForEach(libraries.libraries) { library in
+            Button {
+                libraries.open(library.id)
+            } label: {
+                if library.id == libraries.currentID {
+                    Label(library.name, systemImage: "checkmark")
+                } else {
+                    Text(library.name)
+                }
+            }
+        }
+        Divider()
+        Button {
+            if let reason = libraries.switchBlockedReason { libraries.notice = reason } else { creating = true }
+        } label: {
+            Label("New Library…", systemImage: "plus")
+        }
+        Button { managing = true } label: {
+            Label("Manage Libraries…", systemImage: "books.vertical")
+        }
+    }
+}
+
 /// Asks for a name, then creates a library and opens it.
 struct NewLibraryPrompt: ViewModifier {
     @Binding var isPresented: Bool

@@ -340,6 +340,8 @@ struct BookcasePicker: View {
     @Binding var selected: Shelf?
 
     var body: some View {
+        // Laid out once for the whole case, so every shelf is drawn at the same scale.
+        let layout = BookcaseLayout(bookcase: bookcase)
         VStack(spacing: 0) {
             ForEach(bookcase.orderedShelves) { shelf in
                 Button { withAnimation(.snappy) { selected = shelf } } label: {
@@ -356,7 +358,7 @@ struct BookcasePicker: View {
                                 Text("not scanned").font(Theme.mono(11)).foregroundStyle(Theme.inkMuted)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
-                                MiniShelf(books: shelf.orderedBooks)
+                                MiniShelf(spines: layout.spines(on: shelf), layout: layout)
                             }
                         }
                         .frame(height: 54)
@@ -373,21 +375,23 @@ struct BookcasePicker: View {
     }
 }
 
-/// Spines in proportion, for small previews.
+/// Spines in proportion and where they stand in the shelf photos, for small previews. `layout`
+/// covers the whole bookcase, and the shelf is scaled as a whole (never distorted) to fit.
 struct MiniShelf: View {
-    let books: [Book]
+    let spines: [PlacedSpine]
+    let layout: BookcaseLayout
     var body: some View {
         GeometryReader { geo in
-            let total = max(books.reduce(0) { $0 + $1.drawingWidth }, 0.001)
-            let scale = min(geo.size.width / total, 30 / (books.map(\.drawingWidth).max() ?? 1))
-            HStack(alignment: .bottom, spacing: 0) {
-                ForEach(books) { b in
-                    SpineSwatch(colorHex: b.colorHex, accentHex: b.accentColorHex, title: b.shortTitle,
-                                width: max(CGFloat(b.drawingWidth) * scale, 1.5),
-                                height: geo.size.height * CGFloat(0.72 + 0.28 * min(1, (b.boxY1 - b.boxY0) / 0.8)),
-                                minFont: 3)
+            let size = layout.shelfSize(fitting: geo.size)
+            ZStack(alignment: .bottomLeading) {
+                ForEach(spines) { placed in
+                    let frame = placed.frame(shelfWidth: size.width, shelfHeight: size.height)
+                    SpineSwatch(colorHex: placed.book.colorHex, accentHex: placed.book.accentColorHex,
+                                title: placed.book.shortTitle, width: frame.width, height: frame.height, minFont: 3)
+                        .offset(x: frame.minX)
                 }
             }
+            .frame(width: size.width, height: size.height, alignment: .bottomLeading)
             .frame(maxHeight: .infinity, alignment: .bottom)
         }
     }

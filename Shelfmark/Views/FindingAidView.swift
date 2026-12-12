@@ -289,24 +289,19 @@ struct BookcaseElevation: View {
     let onTap: (Book) -> Void
     @Environment(Router.self) private var router
 
-    private var shelfHeight: CGFloat { 74 * zoom }
     private var caseWidth: CGFloat { 280 * zoom }
     private var containsTarget: Bool { target?.shelf?.bookcase == bookcase }
     private var dimmed: Bool { target != nil && !containsTarget }
 
-    /// Points per unit of `Book.drawingWidth`, chosen so the fullest shelf fits the case.
-    private var widthScale: CGFloat {
-        let fullest = bookcase.shelves.map { $0.books.reduce(0) { $0 + $1.drawingWidth } }.max() ?? 0
-        guard fullest > 0 else { return 1 }
-        return min((caseWidth - 12) / fullest, 40 * zoom / 0.08)
-    }
-
     var body: some View {
+        // Books sit where they are in the shelf photos; every shelf of the case is drawn the same height.
+        let layout = BookcaseLayout(bookcase: bookcase)
+        let shelfHeight = layout.shelfHeight(forWidth: caseWidth)
         VStack(alignment: .leading, spacing: 8) {
             header
             VStack(spacing: 0) {
                 ForEach(bookcase.orderedShelves) { shelf in
-                    shelfRow(shelf)
+                    shelfRow(shelf, layout: layout, shelfHeight: shelfHeight)
                 }
             }
             .padding(.horizontal, 8 * zoom)
@@ -339,10 +334,9 @@ struct BookcaseElevation: View {
         }
     }
 
-    private func shelfRow(_ shelf: Shelf) -> some View {
+    private func shelfRow(_ shelf: Shelf, layout: BookcaseLayout, shelfHeight: CGFloat) -> some View {
         let isTargetShelf = target?.shelf == shelf
         let books = shelf.orderedBooks
-        let tallest = books.map { $0.boxY1 - $0.boxY0 }.max() ?? 1
 
         return ZStack(alignment: .bottomLeading) {
             // Back of the shelf bay.
@@ -355,13 +349,13 @@ struct BookcaseElevation: View {
                     .foregroundStyle(Theme.inkMuted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            HStack(alignment: .bottom, spacing: 0) {
-                ForEach(books) { book in
-                    spine(book, tallest: tallest)
-                }
+            ForEach(layout.spines(on: shelf)) { placed in
+                let frame = placed.frame(shelfWidth: caseWidth, shelfHeight: shelfHeight)
+                spine(placed.book, size: frame.size)
+                    .offset(x: frame.minX)
             }
         }
-        .frame(height: shelfHeight)
+        .frame(width: caseWidth, height: shelfHeight)
         .overlay(alignment: .leading) {
             // Shelf number tab on the left edge.
             Text("\(shelf.number)")
@@ -379,16 +373,13 @@ struct BookcaseElevation: View {
         .zIndex(isTargetShelf ? 1 : 0)
     }
 
-    private func spine(_ book: Book, tallest: Double) -> some View {
+    private func spine(_ book: Book, size: CGSize) -> some View {
         let isTarget = target == book
-        let w = max(CGFloat(book.drawingWidth) * widthScale, 2)
-        let relH = tallest > 0 ? (book.boxY1 - book.boxY0) / tallest : 1
-        let h = shelfHeight * CGFloat(0.62 + 0.36 * relH)
         let othersDim = target != nil && !isTarget
 
         return SpineSwatch(colorHex: book.colorHex, accentHex: book.accentColorHex,
                            title: book.shortTitle, author: zoom > 1.8 ? book.authorSurname : "",
-                           width: w, height: h, minFont: 3)
+                           width: size.width, height: size.height, minFont: 3)
             .saturation(othersDim ? 0.15 : 1)
             .opacity(othersDim ? 0.45 : 1)
             .overlay { if isTarget { PulseRing() } }

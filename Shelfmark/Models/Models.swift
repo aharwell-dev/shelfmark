@@ -389,3 +389,156 @@ struct AddedEntry: Hashable, Sendable {
     /// Rewrites a block of lines with the standard " — " separator.
     static func normalize(_ text: String) -> String { parseAll(text).map(\.line).joined(separator: "\n") }
 }
+
+// MARK: - Drawing books in proportion
+
+extension Book {
+    /// The book's size in the scan, in units of its photo's height (which, once the photo is framed
+    /// to the shelf edges, is about the height of the shelf opening): width is `drawingWidth`,
+    /// height the share of the photo the spine fills. A book without a photo (or without a usable
+    /// box) takes the median size of the measured books on its shelf.
+    var scanSize: CGSize {
+        if let measured = measuredScanSize { return measured }
+        return Book.medianScanSize(of: (shelf?.books ?? []).compactMap(\.measuredScanSize))
+    }
+
+    /// The size read from the photo, or nil when the book has no photo or no usable spine box.
+    var measuredScanSize: CGSize? {
+        guard let photo, photo.pixelWidth > 0, photo.pixelHeight > 0,
+              boxX1 > boxX0, boxY1 - boxY0 > 0.01 else { return nil }
+        return CGSize(width: drawingWidth, height: boxY1 - boxY0)
+    }
+
+    /// Median width and height of measured books; a nominal thin, full-height book when there are none.
+    static func medianScanSize(of sizes: [CGSize]) -> CGSize {
+        guard !sizes.isEmpty else { return CGSize(width: 0.03, height: 1) }
+        let widths = sizes.map(\.width).sorted()
+        let heights = sizes.map(\.height).sorted()
+        return CGSize(width: widths[widths.count / 2], height: heights[heights.count / 2])
+    }
+
+    /// Scan sizes for the books of one shelf, in the same order, computing the fallback only once.
+    static func scanSizes(of books: [Book]) -> [CGSize] {
+        let measured = books.map(\.measuredScanSize)
+        guard measured.contains(where: { $0 == nil }) else { return measured.map { $0 ?? .zero } }
+        let fallback = medianScanSize(of: measured.compactMap { $0 })
+        return measured.map { $0 ?? fallback }
+    }
+}
+
+/// One book placed on its shelf drawing. Horizontal values are fractions of the shelf's inner
+/// width; `height` is a fraction of the shelf opening's height.
+struct PlacedSpine: Identifiable {
+    let book: Book
+    let x: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+    var id: PersistentIdentifier { book.persistentModelID }
+
+    /// The spine's frame in a shelf drawn `shelfWidth` wide and `shelfHeight` high, bottom-aligned.
+    /// Very thin books keep a minimum width so they stay visible; no other book changes size.
+    func frame(shelfWidth: CGFloat, shelfHeight: CGFloat, minWidth: CGFloat = 1.5) -> CGRect {
+        let w = max(width * shelfWidth, minWidth)
+        let h = height * shelfHeight
+        return CGRect(x: x * shelfWidth, y: shelfHeight - h, width: w, height: h)
+    }
+}
+
+/// A shelf laid out as it was photographed: its photos side by side (in `order`) make up the
+/// shelf, so a full shelf spans edge to edge and a part-full one keeps its gaps where they are.
+struct ShelfGeometry {
+    /// Width of the shelf in units of photo height (the sum of its photos' aspect ratios);
+    /// zero when nothing is scanned.
+    let units: CGFloat
+    /// Books left to right.
+    let spines: [PlacedSpine]
+
+    init(shelf: Shelf) {
+        let books = shelf.orderedBooks
+        guard !books.isEmpty else { units = 0; spines = []; return }
+
+        // Where each photo starts along the shelf, in photo-height units.
+        var offsets: [PersistentIdentifier: (offset: CGFloat, aspect: CGFloat)] = [:]
+        var photoUnits: CGFloat = 0
+        for photo in shelf.orderedPhotos where photo.pixelWidth > 0 && photo.pixelHeight > 0 {
+            let aspect = CGFloat(photo.pixelWidth / photo.pixelHeight)
+            offsets[photo.persistentModelID] = (photoUnits, aspect)
+            photoUnits += aspect
+        }
+
+        let sizes = Book.scanSizes(of: books)
+        let measuredHeights = books.compactMap { b -> CGFloat? in
+            let h = b.boxY1 - b.boxY0
+            return h > 0.01 ? CGFloat(min(h, 1)) : nil
+        }.sorted()
+        let medianHeight = measuredHeights.isEmpty ? 0.8 : measuredHeights[measuredHeights.count / 2]
+        func height(_ b: Book) -> CGFloat {
+            let h = b.boxY1 - b.boxY0
+            return h > 0.01 ? CGFloat(min(h, 1)) : medianHeight
+        }
+
+        // Extents in photo-height units: from the photo where there is one, otherwise packed after
+        // the last book placed so far.
+        var extents: [(book: Book, x0: CGFloat, x1: CGFloat, h: CGFloat)] = []
+        var end: CGFloat = 0
+        var unplaced: [(Book, CGFloat)] = []
+        for (book, size) in zip(books, sizes) {
+            if let photo = book.photo, let p = offsets[photo.persistentModelID], book.boxX1 > book.boxX0 {
+                let x0 = p.offset + CGFloat(book.boxX0) * p.aspect
+                let x1 = p.offset + CGFloat(book.boxX1) * p.aspect
+                extents.append((book, x0, x1, height(book)))
+                end = max(end, x1)
+            } else {
+                unplaced.append((book, max(size.width, 0.004)))
+            }
+        }
+        for (book, w) in unplaced {
+            extents.append((book, end, end + w, height(book)))
+            end += w
+        }
+        let total = max(photoUnits, end, 0.001)
+        units = total
+        spines = extents
+            .sorted { $0.x0 < $1.x0 }
+            .map { PlacedSpine(book: $0.book, x: $0.x0 / total, width: ($0.x1 - $0.x0) / total, height: $0.h) }
+    }
+}
+
+/// Every shelf of a bookcase laid out as photographed, with one drawn shelf height for the whole
+/// case so its shelves are equal. Build once per bookcase per render.
+struct BookcaseLayout {
+    /// Drawn shelf height as a fraction of the shelf's inner width.
+    let heightRatio: CGFloat
+    private let shelves: [PersistentIdentifier: ShelfGeometry]
+
+    init(bookcase: Bookcase) {
+        self.init(shelves: bookcase.orderedShelves)
+    }
+
+    init(shelves list: [Shelf]) {
+        var shelves: [PersistentIdentifier: ShelfGeometry] = [:]
+        var ratios: [CGFloat] = []
+        for shelf in list {
+            let g = ShelfGeometry(shelf: shelf)
+            shelves[shelf.persistentModelID] = g
+            if g.units > 0 { ratios.append(1 / g.units) }
+        }
+        ratios.sort()
+        let median = ratios.isEmpty ? 0.28 : ratios[ratios.count / 2]
+        heightRatio = min(max(median, 0.12), 0.5)
+        self.shelves = shelves
+    }
+
+    /// The books of one shelf, placed.
+    func spines(on shelf: Shelf) -> [PlacedSpine] {
+        shelves[shelf.persistentModelID]?.spines ?? []
+    }
+
+    func shelfHeight(forWidth width: CGFloat) -> CGFloat { width * heightRatio }
+
+    /// The largest shelf size that fits `size` without distorting the drawing.
+    func shelfSize(fitting size: CGSize) -> CGSize {
+        let w = min(size.width, size.height / heightRatio)
+        return CGSize(width: w, height: w * heightRatio)
+    }
+}

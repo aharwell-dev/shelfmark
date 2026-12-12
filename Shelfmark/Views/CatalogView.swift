@@ -95,26 +95,7 @@ struct CatalogView: View {
             .navigationTitle(libraries.current.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarTitleMenu {
-                ForEach(libraries.libraries) { library in
-                    Button {
-                        libraries.open(library.id)
-                    } label: {
-                        if library.id == libraries.currentID {
-                            Label(library.name, systemImage: "checkmark")
-                        } else {
-                            Text(library.name)
-                        }
-                    }
-                }
-                Divider()
-                Button {
-                    if let reason = libraries.switchBlockedReason { libraries.notice = reason } else { newLibrary = true }
-                } label: {
-                    Label("New Library…", systemImage: "plus")
-                }
-                Button { managingLibraries = true } label: {
-                    Label("Manage Libraries…", systemImage: "books.vertical")
-                }
+                LibraryMenuItems(libraries: libraries, creating: $newLibrary, managing: $managingLibraries)
             }
             .navigationDestination(for: Book.self) { BookDetailView(book: $0) }
             .navigationDestination(isPresented: $managingLibraries) { LibrariesView() }
