@@ -181,20 +181,27 @@ struct ScanJobView: View {
 
 // MARK: - Live progress
 
-/// How recently the scan heard anything. Green means data is flowing; amber means a quiet spell
-/// (normal while Claude thinks); red means nothing for long enough that something may be wrong.
+/// How recently the scan heard anything. Green means data is flowing. Amber is a quiet spell that
+/// is normal for the stage: Claude thinking over a hard section, or catalog lookups (a book that
+/// needs Claude's web research can take a minute or two, and the light only moves when a book
+/// finishes). Red means silence longer than that stage should take.
 struct LiveIndicator: View {
     let lastActivity: Date
     let now: Date
     let active: Bool
+    /// Finding catalog records rather than reading spines.
+    var lookingUp = false
 
     var body: some View {
         let quiet = now.timeIntervalSince(lastActivity)
         let (color, text): (Color, String) = {
             guard active else { return (Theme.inkMuted, "Idle") }
             if quiet < 15 { return (.green, "Live") }
-            if quiet < 60 { return (.yellow, "Quiet for \(Int(quiet))s") }
-            return (.red, "No response for \(Int(quiet))s")
+            if lookingUp {
+                return quiet < 240 ? (.yellow, "Researching · \(Int(quiet))s") : (.red, "No result for \(Int(quiet))s")
+            }
+            // A spine-reading request gives up after 90 s of silence and is retried or skipped.
+            return quiet < 90 ? (.yellow, "Claude thinking · \(Int(quiet))s") : (.red, "No data for \(Int(quiet))s")
         }()
         HStack(spacing: 6) {
             Circle().fill(color).frame(width: 8, height: 8)
@@ -224,7 +231,8 @@ struct ScanProgressDetail: View {
                         }
                         ProgressBar(value: p)
                         HStack {
-                            LiveIndicator(lastActivity: pipeline.lastActivity, now: now, active: place == nil)
+                            LiveIndicator(lastActivity: pipeline.lastActivity, now: now, active: place == nil,
+                                          lookingUp: pipeline.stage == .cataloging)
                             Spacer()
                             Text("Elapsed \(formatDuration(pipeline.elapsed(at: now)))")
                                 .font(Theme.mono(11)).foregroundStyle(Theme.inkMuted)
@@ -467,7 +475,8 @@ struct ScanJobCard: View {
                         Text("Shelf \(job.shelfLabel)").font(.system(size: 15, weight: .bold))
                         Spacer()
                         if job.isRunning {
-                            LiveIndicator(lastActivity: p.lastActivity, now: tl.date, active: true)
+                            LiveIndicator(lastActivity: p.lastActivity, now: tl.date, active: true,
+                                          lookingUp: p.stage == .cataloging)
                         }
                     }
                     Text(statusLine).font(.caption).foregroundStyle(statusColor).lineLimit(1)

@@ -28,7 +28,10 @@ struct ScanView: View {
     @State private var contentsShelf: Shelf?
     @State private var showCamera = false
     /// What the camera captured, handed to framing once the camera has closed.
-    @State private var captured: CameraPicker.Result?
+    @State private var captured: UIImage?
+    /// Photographing shelf after shelf: once one is framed, the camera comes back for the next.
+    @State private var inSeries = false
+    @State private var reopenCamera = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -48,7 +51,12 @@ struct ScanView: View {
                     }
                     if let bookcase = selectedCase, activeCluster != nil {
                         step(4, "Tap the shelf you're scanning")
-                        BookcasePicker(bookcase: bookcase, selected: $selectedShelf)
+                        Text("A shelf marked not scanned opens the camera. After each photo is framed, the camera comes back for the next shelf down; tap Done to stop.")
+                            .font(.footnote).foregroundStyle(Theme.inkMuted)
+                        BookcasePicker(bookcase: bookcase, selected: $selectedShelf) { shelf in
+                            // A shelf not yet scanned: straight to the camera.
+                            if !isQueued(shelf) { startCamera() }
+                        }
 
                         if let shelf = selectedShelf {
                             step(5, "Capture shelf \(shelf.label)")
@@ -74,19 +82,22 @@ struct ScanView: View {
             }
             .sheet(item: $contentsShelf) { ShelfContentsEditor(shelf: $0) }
             .fullScreenCover(isPresented: $showCamera, onDismiss: {
-                switch captured {
-                case .photo(let img): framing = Framing(source: .photos([img]))
-                case .video(let url): beginVideoFraming(url)
-                case nil: break
+                if let img = captured {
+                    framing = Framing(source: .photos([img]))
+                    inSeries = true
+                } else {
+                    inSeries = false      // Done: the series ends here.
                 }
                 captured = nil
             }) {
-                ShelfCameraScreen(title: "Shelf \(selectedShelf?.label ?? "")") { result in
-                    captured = result
+                ShelfCameraScreen(title: "Shelf \(selectedShelf?.label ?? "")") { image in
+                    captured = image
                     showCamera = false
                 }
             }
-            .fullScreenCover(item: $framing) { f in
+            .fullScreenCover(item: $framing, onDismiss: {
+                if reopenCamera { reopenCamera = false; startCamera() } else { inSeries = false }
+            }) { f in
                 ShelfBoundsView(image: f.currentImage, verticalOnly: f.isVideo,
                                 title: "Frame shelf \(selectedShelf?.label ?? "")",
                                 subtitle: f.count > 1 ? "Photo \(f.index + 1) of \(f.count)" : nil,
@@ -310,7 +321,7 @@ struct ScanView: View {
         VStack(alignment: .leading, spacing: 8) {
             SectionLabel(text: "For best results")
             Label("Stand square to the shelf; fill the frame with one shelf.", systemImage: "rectangle.dashed")
-            Label("For long shelves, record a slow, level video pan from left to right, or take several photos and choose “Add to right end.”", systemImage: "video")
+            Label("For long shelves, photograph them in sections, left to right, and choose “Add to right end” for each section after the first.", systemImage: "rectangle.split.3x1")
             Label("Even, bright light. Avoid glare on glossy jackets.", systemImage: "sun.max")
         }
         .font(.footnote)
@@ -375,10 +386,16 @@ struct ScanView: View {
            let next = bookcase.orderedShelves.first(where: { $0.number == shelf.number + 1 }) {
             selectedShelf = next
             message += " · next: \(next.label)"
+            // In a camera series, go straight on to the next shelf if it still needs scanning.
+            if inSeries && Self.unscanned(next) && !isQueued(next) { reopenCamera = true }
         }
         withAnimation(.snappy) { toast = message }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { withAnimation { toast = nil } }
     }
+
+    static func unscanned(_ shelf: Shelf) -> Bool { shelf.books.isEmpty && !shelf.holdsNonBooks }
+
+    private func isQueued(_ shelf: Shelf) -> Bool { queue.jobs.contains { $0.shelfID == shelf.persistentModelID } }
 
     // MARK: Framing the shelf
 
@@ -448,6 +465,8 @@ struct ScanView: View {
 struct BookcasePicker: View {
     let bookcase: Bookcase
     @Binding var selected: Shelf?
+    /// Called when a shelf that hasn't been scanned is tapped.
+    var onUnscanned: (Shelf) -> Void = { _ in }
 
     private let rowHeight: CGFloat = 38
     private let side: CGFloat = 7
@@ -468,7 +487,10 @@ struct BookcasePicker: View {
             .padding(.vertical, side)
             VStack(spacing: board) {
                 ForEach(shelves) { shelf in
-                    Button { withAnimation(.snappy) { selected = shelf } } label: {
+                    Button {
+                        withAnimation(.snappy) { selected = shelf }
+                        if ScanView.unscanned(shelf) { onUnscanned(shelf) }
+                    } label: {
                         bay(shelf, spines: layout.spines(on: shelf))
                     }
                     .buttonStyle(.plain)
