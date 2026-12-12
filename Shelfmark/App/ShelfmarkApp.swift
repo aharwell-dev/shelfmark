@@ -122,8 +122,6 @@ struct RootView: View {
     }
 }
 
-/// Deletes a book, keeps the shelf's numbering continuous, and clears any highlight on it.
-@MainActor
 /// Why a shelf can't be cleared or deleted right now, or nil if it can.
 @MainActor
 func shelfEditBlockedReason(_ shelf: Shelf, queue: ScanQueue, deleting: Bool) -> String? {
@@ -163,6 +161,8 @@ func deleteShelf(_ shelf: Shelf, context: ModelContext, router: Router) {
     try? context.save()
 }
 
+/// Deletes a book, keeps the shelf's numbering continuous, and clears any highlight on it.
+@MainActor
 func deleteBook(_ book: Book, context: ModelContext, router: Router) {
     if router.highlighted == book { router.highlighted = nil }
     let shelf = book.shelf
