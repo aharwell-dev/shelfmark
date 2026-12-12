@@ -330,6 +330,7 @@ struct BookcaseEditor: View {
     @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @State private var name = ""
     @State private var code = ""
+    @State private var roomID: PersistentIdentifier?
     @State private var clusterID: PersistentIdentifier?
     @State private var shelves = 5
     @State private var clearing: Shelf?
@@ -341,6 +342,30 @@ struct BookcaseEditor: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Room", selection: $roomID) {
+                        ForEach(rooms) { room in
+                            Text(room.name.isEmpty ? "Room" : room.name).tag(Optional(room.persistentModelID))
+                        }
+                    }
+                    .onChange(of: roomID) { _, _ in
+                        // Keep the cluster within the chosen room.
+                        let clusters = selectedRoom?.orderedClusters ?? []
+                        if !clusters.contains(where: { $0.persistentModelID == clusterID }) {
+                            clusterID = clusters.first?.persistentModelID
+                        }
+                    }
+                    Picker("Cluster", selection: $clusterID) {
+                        ForEach(selectedRoom?.orderedClusters ?? []) { c in
+                            Text(c.displayName).tag(Optional(c.persistentModelID))
+                        }
+                    }
+                } header: {
+                    Text("Where it stands")
+                } footer: {
+                    Text(clusterID == nil ? "This room has no clusters yet. Add one under Settings › Rooms and bookcases."
+                                          : "Add rooms and clusters under Settings › Rooms and bookcases.")
+                }
                 Section {
                     TextField("Name (e.g. Left of the fireplace)", text: $name)
                     TextField("Code", text: $code)
@@ -371,19 +396,6 @@ struct BookcaseEditor: View {
                         Text("Swipe left on a shelf to clear it (its books and photos are removed; the shelf stays) or delete it (the shelves below move up one number).")
                     }
                 }
-                Section {
-                    Picker("Room and cluster", selection: $clusterID) {
-                        ForEach(rooms) { room in
-                            ForEach(room.orderedClusters) { c in
-                                Text(c.fullName).tag(Optional(c.persistentModelID))
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Where it stands")
-                } footer: {
-                    Text("Add rooms and clusters under Settings › Rooms and bookcases.")
-                }
                 Section("Preview") {
                     HStack {
                         AddressBadge(address: "\(code.isEmpty ? "A" : code)-1-01", large: true)
@@ -395,7 +407,7 @@ struct BookcaseEditor: View {
             .navigationTitle(bookcase == nil ? "New bookcase" : "Edit bookcase")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(code.isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(code.isEmpty || clusterID == nil) }
             }
             .confirmationDialog("Clear this shelf?", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }),
                                 titleVisibility: .visible, presenting: clearing) { shelf in
@@ -425,9 +437,13 @@ struct BookcaseEditor: View {
                     name = "Bookcase \(code)"
                 }
                 if clusterID == nil { clusterID = (preset ?? rooms.first?.orderedClusters.first)?.persistentModelID }
+                let cluster = clusterID.flatMap { context.model(for: $0) as? Cluster }
+                roomID = (cluster?.room ?? rooms.first)?.persistentModelID
             }
         }
     }
+
+    private var selectedRoom: Room? { rooms.first { $0.persistentModelID == roomID } }
 
     private func shelfSummary(_ shelf: Shelf) -> String {
         if shelf.holdsNonBooks { return shelf.contentsNote }

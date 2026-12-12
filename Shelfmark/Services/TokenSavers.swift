@@ -49,6 +49,8 @@ final class TileReadingCache: @unchecked Sendable {
         let hash: [UInt64]
         let aspect: Double
         let readings: [SpineReading]
+        var shelfLeft: Double?
+        var shelfRight: Double?
         let at: Date
     }
 
@@ -62,22 +64,24 @@ final class TileReadingCache: @unchecked Sendable {
         entries = (try? JSONDecoder().decode([Entry].self, from: Data(contentsOf: url))) ?? []
     }
 
-    func lookup(_ image: CGImage) -> [SpineReading]? {
+    func lookup(_ image: CGImage) -> SpineScan? {
         guard let hash = ImageHash.dHash(image) else { return nil }
         let aspect = Double(image.width) / Double(max(image.height, 1))
         lock.lock(); defer { lock.unlock() }
         return entries.last {
             abs($0.aspect - aspect) < 0.02 && ImageHash.distance($0.hash, hash) <= 6
-        }?.readings
+        }.map { SpineScan(books: $0.readings, shelfLeft: $0.shelfLeft, shelfRight: $0.shelfRight) }
     }
 
-    func store(_ image: CGImage, readings: [SpineReading]) {
+    func store(_ image: CGImage, scan: SpineScan) {
+        let readings = scan.books
         guard let hash = ImageHash.dHash(image), !readings.isEmpty else { return }
         let aspect = Double(image.width) / Double(max(image.height, 1))
         // Matches to a shelf's earlier books are worked out afresh on every scan.
         let clean = readings.map { r -> SpineReading in var r = r; r.known = nil; return r }
         lock.lock()
-        entries.append(Entry(hash: hash, aspect: aspect, readings: clean, at: .now))
+        entries.append(Entry(hash: hash, aspect: aspect, readings: clean, shelfLeft: scan.shelfLeft,
+                             shelfRight: scan.shelfRight, at: .now))
         if entries.count > 300 { entries.removeFirst(entries.count - 300) }
         let data = try? JSONEncoder().encode(entries)
         lock.unlock()

@@ -19,11 +19,14 @@ struct LibraryMapView: View {
     /// Bumped on each rebuild, so an isolated case refreshes its synopsis when its contents change.
     @State private var version = 0
     @State private var stale = true
+    /// The room the map is narrowed to, if any.
+    @State private var focusedRoom: Room?
     @State private var focusedCluster: Cluster?
     @State private var focusedCase: Bookcase?
     @State private var newLibrary = false
     @State private var managingLibraries = false
 
+    private var activeRoom: Room? { live(focusedRoom) }
     private var activeCluster: Cluster? { live(focusedCluster) }
     private var activeCase: Bookcase? { live(focusedCase) }
     private var isFocused: Bool { activeCluster != nil || activeCase != nil }
@@ -58,7 +61,8 @@ struct LibraryMapView: View {
                         .zIndex(3)
                     } else if let cluster = activeCluster {
                         FocusContainer(minHeight: geo.size.height, onBackground: { back() }) {
-                            ClusterFocusPanel(cluster: cluster, sketches: sketches, width: geo.size.width - 32) { bookcase in
+                            ClusterFocusPanel(cluster: cluster, sketches: sketches, width: geo.size.width - 32,
+                                              openRoom: { cluster.room.map { focus(room: $0) } }) { bookcase in
                                 focus(bookcase: bookcase)
                             }
                         }
@@ -71,7 +75,7 @@ struct LibraryMapView: View {
             .navigationTitle("Library")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if isFocused {
+                if isFocused || activeRoom != nil {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { back() } label: {
                             Label("Back", systemImage: "chevron.left").labelStyle(.titleAndIcon)
@@ -101,22 +105,37 @@ struct LibraryMapView: View {
             focusedCase = nil
             focusedCluster = cluster
         }
+        if let room = cluster.room { router.currentRoom = room }
+    }
+
+    private func focus(room: Room) {
+        withAnimation(.spring(duration: 0.4)) {
+            focusedCase = nil
+            focusedCluster = nil
+            focusedRoom = room
+        }
+        router.currentRoom = room
     }
 
     private func focus(bookcase: Bookcase) {
         withAnimation(.spring(duration: 0.4)) { focusedCase = bookcase }
+        if let room = bookcase.cluster?.room { router.currentRoom = room }
     }
 
-    /// One level up: from a case to its cluster, from a cluster to the map.
+    /// One level up: from a case to its cluster, from a cluster to the map (or the room it was
+    /// opened from), from a room to the whole library.
     private func back() {
         withAnimation(.spring(duration: 0.35)) {
             if activeCase != nil && activeCluster != nil {
                 focusedCase = nil
-            } else {
+            } else if activeCase != nil || activeCluster != nil {
                 focusedCase = nil
                 focusedCluster = nil
+            } else {
+                focusedRoom = nil
             }
         }
+        router.currentRoom = activeRoom ?? activeCluster?.room ?? activeCase?.cluster?.room
     }
 
     // MARK: Drawings
@@ -146,9 +165,13 @@ struct LibraryMapView: View {
                 if bookcases.isEmpty {
                     emptyState
                 } else {
-                    ForEach(rooms) { room in roomSection(room) }
-                    let unplaced = bookcases.filter { $0.cluster == nil }
-                    if !unplaced.isEmpty { unplacedSection(unplaced) }
+                    if let room = activeRoom {
+                        roomSection(room)
+                    } else {
+                        ForEach(rooms) { room in roomSection(room) }
+                        let unplaced = bookcases.filter { $0.cluster == nil }
+                        if !unplaced.isEmpty { unplacedSection(unplaced) }
+                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -211,15 +234,27 @@ struct LibraryMapView: View {
     private func roomSection(_ room: Room) -> some View {
         let cases = room.bookcases
         let counts: String = cases.isEmpty ? "empty" : "\(countPhrase(cases.count, "bookcase")) · \(countPhrase(bookCount(cases), "book"))"
+        let isolated = activeRoom == room
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(room.name.isEmpty ? "Room" : room.name)
-                    .font(Theme.display(28))
-                    .foregroundStyle(Theme.ink)
-                Text(counts)
-                    .font(Theme.mono(11))
-                    .foregroundStyle(Theme.inkMuted)
+            Button { if !isolated { focus(room: room) } } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(room.name.isEmpty ? "Room" : room.name)
+                        .font(Theme.display(isolated ? 40 : 28))
+                        .foregroundStyle(Theme.ink)
+                    Text(counts)
+                        .font(Theme.mono(11))
+                        .foregroundStyle(Theme.inkMuted)
+                    if !isolated {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .heavy))
+                            .foregroundStyle(Theme.signal)
+                    }
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .allowsHitTesting(!isolated)
+            .accessibilityHint(isolated ? "" : "Shows this room on its own")
             if cases.isEmpty {
                 Text("No bookcases in this room yet")
                     .font(Theme.mono(11))
@@ -236,8 +271,10 @@ struct LibraryMapView: View {
     }
 
     /// Width of each miniature case, so a cluster's card stays within the screen.
+    /// Larger when a single room is shown.
     private func thumbnailWidth(count: Int) -> CGFloat {
-        max(22, min(54, 280 / CGFloat(max(count, 1)) - 4))
+        activeRoom == nil ? max(22, min(54, 280 / CGFloat(max(count, 1)) - 4))
+                          : max(30, min(90, 330 / CGFloat(max(count, 1)) - 4))
     }
 
     private func clusterCard(_ cluster: Cluster) -> some View {
@@ -367,6 +404,7 @@ private struct ClusterFocusPanel: View {
     let sketches: [PersistentIdentifier: CaseSketch]
     /// Width available to the panel.
     let width: CGFloat
+    var openRoom: () -> Void = {}
     let open: (Bookcase) -> Void
 
     private func sketch(for bookcase: Bookcase) -> CaseSketch {
@@ -380,7 +418,11 @@ private struct ClusterFocusPanel: View {
         let books = cases.reduce(0) { $0 + sketch(for: $1).bookCount }
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 6) {
-                Text(cluster.room?.name ?? "Room").foregroundStyle(Theme.inkMuted)
+                Button { openRoom() } label: {
+                    Text(cluster.room?.name ?? "Room").foregroundStyle(Theme.signal)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows this room")
                 Text("›").foregroundStyle(Theme.inkMuted)
                 Text(cluster.displayName).foregroundStyle(Theme.ink)
             }

@@ -57,6 +57,8 @@ final class Router {
     var reviewShelf: Shelf?
     /// Bookcase shown as a full illustrated elevation.
     var fullBookcase: Bookcase?
+    /// The room open in the Library tab (nil on the whole-library map); Scan starts there.
+    var currentRoom: Room?
 
     func find(_ book: Book) {
         highlighted = book
@@ -69,6 +71,7 @@ final class Router {
         highlighted = nil
         reviewShelf = nil
         fullBookcase = nil
+        currentRoom = nil
     }
 }
 

@@ -12,6 +12,8 @@ struct ScanView: View {
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
     @Query(sort: \Room.sortOrder) private var rooms: [Room]
 
+    /// The room whose bookcases are offered (nil: all rooms). Starts at the room open in Library.
+    @State private var scanRoom: Room?
     @State private var selectedCase: Bookcase?
     @State private var selectedShelf: Shelf?
     @State private var saveMode: SaveMode = .replace
@@ -30,6 +32,7 @@ struct ScanView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     if !queue.jobs.isEmpty { queueSection }
                     step(1, "Choose a bookcase")
+                    if rooms.count > 1 { roomMenu }
                     caseChips
 
                     if let bookcase = selectedCase {
@@ -48,7 +51,8 @@ struct ScanView: View {
             .background(Theme.ground)
             .navigationTitle("Scan")
             .sheet(isPresented: $showNewCase) {
-                BookcaseEditor(bookcase: nil, nextOrder: bookcases.count) { created in
+                BookcaseEditor(bookcase: nil, nextOrder: bookcases.count,
+                               preset: newCasePreset) { created in
                     selectedCase = created
                     selectedShelf = created.orderedShelves.first
                 }
@@ -92,8 +96,13 @@ struct ScanView: View {
             } message: { Text(loadError ?? "") }
             .onAppear {
                 LibraryLayout.ensureDefault(context)
-                if selectedCase == nil { selectedCase = LibraryLayout.orderedBookcases(rooms, all: bookcases).first }
+                if scanRoom == nil, selectedCase == nil, let room = router.currentRoom, room.modelContext != nil { choose(room: room) }
+                if selectedCase == nil { selectedCase = offeredCases.first }
                 if selectedShelf == nil { selectedShelf = selectedCase?.orderedShelves.first }
+            }
+            // Coming over from a room in Library: start in that room.
+            .onChange(of: router.tab) { _, tab in
+                if tab == .scan, let room = router.currentRoom, room.modelContext != nil, room != scanRoom { choose(room: room) }
             }
         }
     }
@@ -109,10 +118,48 @@ struct ScanView: View {
         }
     }
 
+    /// Bookcases in the chosen room, or every bookcase.
+    private var offeredCases: [Bookcase] {
+        let all = LibraryLayout.orderedBookcases(rooms, all: bookcases)
+        guard let room = scanRoom, room.modelContext != nil else { return all }
+        return all.filter { $0.cluster?.room == room }
+    }
+
+    /// Where a bookcase added here goes: the selected case's cluster when it is in the chosen room,
+    /// otherwise the chosen room's first cluster.
+    private var newCasePreset: Cluster? {
+        if let c = selectedCase?.cluster, scanRoom == nil || c.room == scanRoom { return c }
+        return scanRoom?.orderedClusters.first
+    }
+
+    private func choose(room: Room?) {
+        scanRoom = room
+        if let current = selectedCase, offeredCases.contains(where: { $0 === current }) { return }
+        selectedCase = offeredCases.first
+        selectedShelf = selectedCase?.orderedShelves.first
+    }
+
+    private var roomMenu: some View {
+        Menu {
+            Button("All rooms") { withAnimation(.snappy) { choose(room: nil) } }
+            ForEach(rooms) { room in
+                Button(room.name.isEmpty ? "Room" : room.name) { withAnimation(.snappy) { choose(room: room) } }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text("Room").font(Theme.mono(11, weight: .bold)).foregroundStyle(Theme.inkMuted)
+                Text(scanRoom.map { $0.name.isEmpty ? "Room" : $0.name } ?? "All rooms")
+                    .font(.headline).foregroundStyle(Theme.ink)
+                Image(systemName: "chevron.down").font(.system(size: 12, weight: .heavy)).foregroundStyle(Theme.signal)
+            }
+        }
+        .accessibilityLabel("Room: \(scanRoom?.name ?? "All rooms")")
+    }
+
     private var caseChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                ForEach(LibraryLayout.orderedBookcases(rooms, all: bookcases)) { bc in
+                ForEach(offeredCases) { bc in
                     Button {
                         withAnimation(.snappy) {
                             selectedCase = bc
@@ -361,8 +408,10 @@ struct BookcasePicker: View {
                                 MiniShelf(spines: layout.spines(on: shelf), layout: layout)
                             }
                         }
-                        .frame(height: 54)
+                        // The shelf at its real proportions, so a full shelf is drawn full.
+                        .aspectRatio(1 / max(layout.heightRatio, 0.01), contentMode: .fit)
                         .overlay(Rectangle().stroke(selected == shelf ? Theme.signal : .clear, lineWidth: 2))
+                        .frame(maxWidth: .infinity, maxHeight: 110, alignment: .leading)
                     }
                     .padding(.vertical, 5)
                     .overlay(alignment: .bottom) { Rectangle().fill(Theme.wood).frame(height: 5).padding(.leading, 32) }

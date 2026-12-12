@@ -154,6 +154,11 @@ final class ShelfPhoto {
     var pixelHeight: Double
     var capturedAt: Date
     var fromVideo: Bool
+    /// Where the shelf itself starts and ends in the photo (fractions of its width): the inner
+    /// faces of the bookcase sides, or the photo's edge where the shelf runs on beyond it.
+    /// -1 when not recorded (scans made before this was measured).
+    var shelfX0: Double = -1
+    var shelfX1: Double = -1
     var shelf: Shelf?
 
     @Relationship(deleteRule: .nullify, inverse: \Book.photo)
@@ -457,13 +462,16 @@ struct ShelfGeometry {
         let books = shelf.orderedBooks
         guard !books.isEmpty else { units = 0; spines = []; return }
 
-        // Where each photo starts along the shelf, in photo-height units.
-        var offsets: [PersistentIdentifier: (offset: CGFloat, aspect: CGFloat)] = [:]
+        // Where each photo's part of the shelf starts along the shelf, in photo-height units. Only
+        // the stretch of each photo between the shelf's ends counts; for older scans, where the ends
+        // weren't measured, the stretch from the first book to the last in that photo.
+        var offsets: [PersistentIdentifier: (offset: CGFloat, aspect: CGFloat, start: CGFloat)] = [:]
         var photoUnits: CGFloat = 0
         for photo in shelf.orderedPhotos where photo.pixelWidth > 0 && photo.pixelHeight > 0 {
             let aspect = CGFloat(photo.pixelWidth / photo.pixelHeight)
-            offsets[photo.persistentModelID] = (photoUnits, aspect)
-            photoUnits += aspect
+            let span = ShelfGeometry.span(of: photo, books: books)
+            offsets[photo.persistentModelID] = (photoUnits, aspect, span.lowerBound)
+            photoUnits += aspect * (span.upperBound - span.lowerBound)
         }
 
         let sizes = Book.scanSizes(of: books)
@@ -484,8 +492,8 @@ struct ShelfGeometry {
         var unplaced: [(Book, CGFloat)] = []
         for (book, size) in zip(books, sizes) {
             if let photo = book.photo, let p = offsets[photo.persistentModelID], book.boxX1 > book.boxX0 {
-                let x0 = p.offset + CGFloat(book.boxX0) * p.aspect
-                let x1 = p.offset + CGFloat(book.boxX1) * p.aspect
+                let x0 = p.offset + max(CGFloat(book.boxX0) - p.start, 0) * p.aspect
+                let x1 = p.offset + max(CGFloat(book.boxX1) - p.start, 0) * p.aspect
                 extents.append((book, x0, x1, height(book)))
                 end = max(end, x1)
             } else {
@@ -497,10 +505,29 @@ struct ShelfGeometry {
             end += w
         }
         let total = max(photoUnits, end, 0.001)
+        // Books a little past a measured end are kept on the shelf.
+        extents = extents.map { e in
+            let w = e.x1 - e.x0
+            let x0 = min(max(e.x0, 0), max(total - w, 0))
+            return (book: e.book, x0: x0, x1: x0 + w, h: e.h)
+        }
         units = total
         spines = extents
             .sorted { $0.x0 < $1.x0 }
             .map { PlacedSpine(book: $0.book, x: $0.x0 / total, width: ($0.x1 - $0.x0) / total, height: $0.h) }
+    }
+}
+
+extension ShelfGeometry {
+    /// The part of a photo that is shelf, as fractions of its width.
+    static func span(of photo: ShelfPhoto, books: [Book]) -> ClosedRange<CGFloat> {
+        if photo.shelfX0 >= 0, photo.shelfX1 > photo.shelfX0 + 0.02, photo.shelfX1 <= 1.0001 {
+            return CGFloat(photo.shelfX0)...CGFloat(min(photo.shelfX1, 1))
+        }
+        let own = books.filter { $0.photo == photo && $0.boxX1 > $0.boxX0 }
+        guard let lo = own.map(\.boxX0).min(), let hi = own.map(\.boxX1).max(),
+              min(hi, 1) > max(lo, 0) else { return 0...1 }
+        return CGFloat(max(lo, 0))...CGFloat(min(hi, 1))
     }
 }
 

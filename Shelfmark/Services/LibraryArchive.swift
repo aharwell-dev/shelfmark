@@ -47,6 +47,8 @@ struct LibraryArchive: Codable {
         var pixelWidth, pixelHeight: Double
         var capturedAt: Date
         var fromVideo: Bool
+        var shelfX0: Double?
+        var shelfX1: Double?
     }
 
     struct ArchivedBook: Codable {
@@ -92,7 +94,8 @@ struct LibraryArchive: Codable {
                         number: shelf.number, lastScanned: shelf.lastScanned, contentsNote: shelf.contentsNote,
                         photos: shelf.orderedPhotos.map {
                             ArchivedPhoto(order: $0.order, image: $0.imageData, pixelWidth: $0.pixelWidth,
-                                          pixelHeight: $0.pixelHeight, capturedAt: $0.capturedAt, fromVideo: $0.fromVideo)
+                                          pixelHeight: $0.pixelHeight, capturedAt: $0.capturedAt, fromVideo: $0.fromVideo,
+                                          shelfX0: $0.shelfX0, shelfX1: $0.shelfX1)
                         },
                         books: shelf.orderedBooks.map(archived))
                 })
@@ -183,6 +186,8 @@ struct LibraryArchive: Codable {
                                            pixelSize: CGSize(width: p.pixelWidth, height: p.pixelHeight),
                                            fromVideo: p.fromVideo)
                     photo.capturedAt = p.capturedAt
+                    photo.shelfX0 = p.shelfX0 ?? -1
+                    photo.shelfX1 = p.shelfX1 ?? -1
                     photo.shelf = shelf
                     context.insert(photo)
                     photos[p.order] = photo

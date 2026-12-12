@@ -185,13 +185,27 @@ function drawingWidth(b) {
   const p = photoOf(b);
   return p && p.pixelHeight > 0 ? w * p.pixelWidth / p.pixelHeight : w * 4;
 }
-/** A shelf as photographed: its photos side by side, measured in photo-height units. */
+/** The part of a photo that is shelf (fractions of its width): the ends Claude measured when scanning,
+ *  or, for older scans, the stretch from the first book to the last in that photo. Same rule as the iPhone. */
+function photoSpan(p, books) {
+  if (p.shelfX0 >= 0 && p.shelfX1 > p.shelfX0 + 0.02 && p.shelfX1 <= 1.0001) return [p.shelfX0, Math.min(p.shelfX1, 1)];
+  const own = books.filter((b) => b.photoUid === p.uid && (b.boxX1 ?? 0) > (b.boxX0 ?? 0));
+  if (!own.length) return [0, 1];
+  const lo = Math.min(...own.map((b) => b.boxX0)), hi = Math.max(...own.map((b) => b.boxX1));
+  return Math.min(hi, 1) > Math.max(lo, 0) ? [Math.max(lo, 0), Math.min(hi, 1)] : [0, 1];
+}
+/** A shelf as photographed: the shelf part of its photos side by side, measured in photo-height units. */
 function shelfUnits(shelf) {
   const photos = all("photo").filter((p) => p.shelfUid === shelf.uid && p.pixelWidth > 0 && p.pixelHeight > 0)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const offset = {}; let units = 0;
-  for (const p of photos) { offset[p.uid] = units; units += p.pixelWidth / p.pixelHeight; }
-  return { offset, units };
+  const books = booksOn(shelf);
+  const offset = {}, start = {}; let units = 0;
+  for (const p of photos) {
+    const [x0, x1] = photoSpan(p, books);
+    offset[p.uid] = units; start[p.uid] = x0;
+    units += (p.pixelWidth / p.pixelHeight) * (x1 - x0);
+  }
+  return { offset, start, units };
 }
 const median = (xs) => { const v = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b); return v.length ? v[Math.floor(v.length / 2)] : null; };
 
@@ -206,7 +220,7 @@ function caseShelfHeight(shelves, innerW, fallback) {
  *  Width and height are both fractions of the shelf opening, so proportions are true. */
 function shelfLayout(shelf, innerW, shelfH) {
   const list = booksOn(shelf);
-  const { offset, units } = shelfUnits(shelf);
+  const { offset, start, units } = shelfUnits(shelf);
   const heights = list.map((b) => (b.boxY1 ?? 0) - (b.boxY0 ?? 0)).filter((h) => h > 0.01);
   const typicalH = median(heights) ?? 0.8;
   const packed = !(units > 0);
@@ -219,7 +233,10 @@ function shelfLayout(shelf, innerW, shelfH) {
     let x0, x1;
     if (!packed && p && offset[p.uid] !== undefined) {
       const aspect = p.pixelWidth / p.pixelHeight;
-      x0 = offset[p.uid] + (b.boxX0 ?? 0) * aspect; x1 = offset[p.uid] + (b.boxX1 ?? 0) * aspect;
+      x0 = offset[p.uid] + Math.max((b.boxX0 ?? 0) - start[p.uid], 0) * aspect;
+      x1 = offset[p.uid] + Math.max((b.boxX1 ?? 0) - start[p.uid], 0) * aspect;
+      // A book a little past a measured end stays on the shelf.
+      const w = x1 - x0; x0 = Math.min(Math.max(x0, 0), Math.max(total - w, 0)); x1 = x0 + w;
     } else { x0 = cursor; x1 = cursor + drawingWidth(b); }
     cursor = Math.max(cursor, x1);
     return { b, left: x0 * scale, width: Math.max((x1 - x0) * scale, 1.5), height: Math.min(h, 1) * shelfH };

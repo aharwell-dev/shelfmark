@@ -74,6 +74,11 @@ struct ClaudeVisionService {
     design in at most twelve words (e.g. "cream spine, red serif caps, black torch at foot"). spine_text is the \
     literal visible text. confidence is 0–1 for the title/author identification.
 
+    shelf_left and shelf_right are where this shelf itself begins and ends in the image, as fractions \
+    of its width: the inner face of the bookcase's side panel (or the wall or the shelf board's end) \
+    on each side. When the shelf continues beyond that edge of the image, give -1 for that side. \
+    They mark the shelf's ends even when books stop short of them, so empty shelf space stays empty.
+
     Include spines you cannot identify, with title set to an empty string, so the shelf positions \
     stay correct. Do not include objects that are not books. Return only the JSON.
     """
@@ -105,9 +110,11 @@ struct ClaudeVisionService {
                                  "graphic_notes", "confidence", "known"],
                     "additionalProperties": false
                 ]
-            ]
+            ],
+            "shelf_left": ["type": "number"],
+            "shelf_right": ["type": "number"]
         ],
-        "required": ["books"],
+        "required": ["books", "shelf_left", "shelf_right"],
         "additionalProperties": false
     ]
 
@@ -122,7 +129,7 @@ struct ClaudeVisionService {
     /// `closeUp` tells Claude the image is an enlarged part of the shelf.
     func readSpines(jpeg: Data, ocrHints: [String], effort: String? = nil, known: [String] = [],
                     closeUp: Bool = false,
-                    onEvent: @escaping @Sendable (SpineStreamEvent) -> Void = { _ in }) async throws -> [SpineReading] {
+                    onEvent: @escaping @Sendable (SpineStreamEvent) -> Void = { _ in }) async throws -> SpineScan {
         guard !apiKey.isEmpty else { throw ClaudeError.missingKey }
 
         var userText = closeUp
@@ -245,9 +252,16 @@ struct ClaudeVisionService {
         guard let textData = text.data(using: .utf8), !text.isEmpty else {
             throw ClaudeError.badResponse("The response contained no results.")
         }
-        struct Envelope: Codable { let books: [SpineReading] }
+        struct Envelope: Codable {
+            let books: [SpineReading]
+            let shelfLeft: Double?
+            let shelfRight: Double?
+            enum CodingKeys: String, CodingKey { case books, shelfLeft = "shelf_left", shelfRight = "shelf_right" }
+        }
         do {
-            return try JSONDecoder().decode(Envelope.self, from: textData).books
+            let e = try JSONDecoder().decode(Envelope.self, from: textData)
+            func edge(_ v: Double?) -> Double? { v.flatMap { $0 >= 0 && $0 <= 1 ? $0 : nil } }
+            return SpineScan(books: e.books, shelfLeft: edge(e.shelfLeft), shelfRight: edge(e.shelfRight))
         } catch {
             throw ClaudeError.badResponse("Couldn't read the results: \(text.prefix(120))")
         }
@@ -295,6 +309,14 @@ struct ClaudeVisionService {
         last = last.replacingOccurrences(of: "**", with: "")
         return last.count > 140 ? "…" + last.suffix(139) : last
     }
+}
+
+/// What one spine-reading request found: the spines, and where the shelf ends in the image
+/// (nil for a side where the shelf runs on past the image's edge).
+struct SpineScan: Codable, Sendable {
+    var books: [SpineReading]
+    var shelfLeft: Double?
+    var shelfRight: Double?
 }
 
 /// Progress reported while a spine-reading request streams.

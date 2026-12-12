@@ -398,7 +398,8 @@ final class SyncManager {
         }
         for p in (try? context.fetch(FetchDescriptor<ShelfPhoto>())) ?? [] {
             add("photo", p.uid, ["shelfUid": p.shelf?.uid ?? "", "order": p.order, "pixelWidth": p.pixelWidth,
-                                 "pixelHeight": p.pixelHeight, "capturedAt": ms(p.capturedAt), "fromVideo": p.fromVideo])
+                                 "pixelHeight": p.pixelHeight, "capturedAt": ms(p.capturedAt), "fromVideo": p.fromVideo,
+                                 "shelfX0": p.shelfX0, "shelfX1": p.shelfX1])
         }
         for b in (try? context.fetch(FetchDescriptor<Book>())) ?? [] {
             add("book", b.uid, bookData(b))
@@ -511,6 +512,8 @@ final class SyncManager {
                 }()
                 x.order = int(d, "order")
                 x.pixelWidth = dbl(d, "pixelWidth"); x.pixelHeight = dbl(d, "pixelHeight")
+                x.shelfX0 = (d["shelfX0"] as? NSNumber)?.doubleValue ?? -1
+                x.shelfX1 = (d["shelfX1"] as? NSNumber)?.doubleValue ?? -1
                 x.shelf = shelves[str(d, "shelfUid")] ?? x.shelf
 
             case "book":
