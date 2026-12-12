@@ -554,7 +554,7 @@ private struct CaseFocusPanel: View {
                     ZStack(alignment: .bottomLeading) {
                         Rectangle().fill(Color.black.opacity(0.45))
                         if shelf.holdsNonBooks {
-                            NonBookShelfFill(note: shelf.contentsNote)
+                            NonBookShelfFill(note: shelf.contentsNote, objects: shelf.drawnObjects)
                         } else if shelf.books.isEmpty {
                             Text("not scanned")
                                 .font(Theme.mono(10))
@@ -706,12 +706,16 @@ struct CaseSketch {
         let width: CGFloat
         let height: CGFloat
         let color: Color
+        /// Objects only: drawn with rounded corners.
+        var round = false
     }
 
     struct Row {
         let number: Int
         let note: String
         let bars: [Bar]
+        /// Objects on a shelf that holds no books, drawn in place of the hatch.
+        var objects: [Bar] = []
     }
 
     /// Drawn shelf height as a fraction of the shelf's inner width.
@@ -734,7 +738,11 @@ struct CaseSketch {
                     color: Color(hex: placed.book.colorHex, fallback: Theme.panelRaised))
             }
             count += bars.count
-            return Row(number: shelf.number, note: shelf.contentsNote, bars: bars)
+            let objects = shelf.drawnObjects.map { o in
+                Bar(x: o.x, width: o.width, height: o.height,
+                    color: Color(hex: o.colorHex, fallback: Theme.panelRaised), round: o.round)
+            }
+            return Row(number: shelf.number, note: shelf.contentsNote, bars: bars, objects: objects)
         }
         return CaseSketch(heightRatio: layout.heightRatio, shelves: rows, bookCount: count)
     }
@@ -782,7 +790,15 @@ struct CaseSketchView: View {
             let bay = CGRect(x: gutter + side, y: y, width: inner, height: shelfHeight)
             context.fill(Path(bay), with: .color(Color.black.opacity(0.55)))
 
-            if !row.note.isEmpty {
+            if !row.objects.isEmpty {
+                for o in row.objects {
+                    let h = o.height * shelfHeight
+                    let rect = CGRect(x: bay.minX + o.x * inner, y: bay.maxY - h,
+                                      width: max(o.width * inner, minWidth * 2), height: h)
+                    let r = o.round ? min(rect.width, rect.height) * 0.4 : 0
+                    context.fill(Path(roundedRect: rect, cornerRadius: r), with: .color(o.color))
+                }
+            } else if !row.note.isEmpty {
                 var hatch = Path()
                 let step: CGFloat = large ? 8 : 4
                 var x = bay.minX - bay.height

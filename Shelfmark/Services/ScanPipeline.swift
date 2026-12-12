@@ -49,6 +49,18 @@ struct DraftSegment: Identifiable {
     /// Where the shelf begins and ends in the image (fractions of its width).
     var shelfX0: Double = 0
     var shelfX1: Double = 1
+    /// Things that aren't books, read when "Draw objects" is on.
+    var objects: [DraftObject] = []
+    /// Claude's words for what the shelf holds when there are no books.
+    var contents: [String] = []
+}
+
+/// Something other than a book found in a photo, with its box in the photo's coordinates.
+struct DraftObject: Hashable, Sendable {
+    var label: String
+    var box: CGRect
+    var colorHex: String
+    var round: Bool
 }
 
 /// The spines found in one photo, and the shelf's ends where Claude could see them.
@@ -56,6 +68,8 @@ struct SegmentReading {
     var books: [DraftBook] = []
     var left: CGFloat?
     var right: CGFloat?
+    var objects: [DraftObject] = []
+    var contents: [String] = []
 }
 
 enum ScanInput {
@@ -236,10 +250,13 @@ final class ScanPipeline {
                 }
                 guard let jpeg else { continue }
                 var segment = DraftSegment(image: image, jpeg: jpeg, fromVideo: fromVideo, books: colored)
+                segment.objects = perSegment[s].objects.sorted { $0.box.minX < $1.box.minX }
+                segment.contents = perSegment[s].contents
                 (segment.shelfX0, segment.shelfX1) = Self.shelfEnds(perSegment[s], books: colored)
                 segments.append(segment)
             }
             log("Found \(allBooks.count) spines")
+            if allBooks.isEmpty && !allObjects.isEmpty { log("Found \(allObjects.count) objects and no books") }
             let kept = allBooks.filter { $0.existing != nil }.count
             if kept > 0 { log("\(kept) were already cataloged on this shelf; their records are kept") }
 
@@ -267,6 +284,7 @@ final class ScanPipeline {
         // Each section is read quickly first; only spines Claude is unsure of are read again, closer
         // and more carefully, at the effort chosen in Settings (at least medium).
         let careful = AppSettings.effort == "high" ? "high" : "medium"
+        let withObjects = AppSettings.drawObjects
         var results = Array(repeating: SegmentReading(), count: segmentCount)
         var failures: [String] = []
 
@@ -279,9 +297,14 @@ final class ScanPipeline {
                         await self.update(i) { $0.phase = .ocr; $0.startedAt = .now }
                         let readings: [SpineReading]
                         var ends: (left: Double?, right: Double?) = (nil, nil)
-                        if let cached = TileReadingCache.shared.lookup(tile.image) {
+                        var objectReadings: [ObjectReading] = []
+                        var contents = ""
+                        // A cached reading made without objects can't stand in when objects are wanted.
+                        if let cached = TileReadingCache.shared.lookup(tile.image), !withObjects || cached.objects != nil {
                             readings = cached.books
                             ends = (cached.shelfLeft, cached.shelfRight)
+                            objectReadings = cached.objects ?? []
+                            contents = cached.contents ?? ""
                             await self.update(i, log: "Section \(i + 1): same picture as an earlier scan; reused its \(cached.books.count) spines") { _ in }
                         } else {
                             let hints = await SpineOCR.recognize(in: tile.image).map(\.text)
@@ -292,11 +315,14 @@ final class ScanPipeline {
                             let small = ImageUtils.scaled(tile.image, maxEdge: 1568)
                             guard let jpeg = ImageUtils.jpegData(small, quality: 0.85) else { return (i, .success(SegmentReading())) }
 
-                            let scan = try await claude.readSpines(jpeg: jpeg, ocrHints: hints, effort: "low", known: knownLines) { event in
+                            let scan = try await claude.readSpines(jpeg: jpeg, ocrHints: hints, effort: "low", known: knownLines,
+                                                                objects: withObjects) { event in
                                 Task { @MainActor in self.handle(event, tile: i) }
                             }
                             let first = scan.books
                             ends = (scan.shelfLeft, scan.shelfRight)
+                            objectReadings = scan.objects ?? []
+                            contents = scan.contents ?? ""
                             let unsure = first.filter(Self.isUncertain).count
                             if unsure > 0 {
                                 await self.update(i, log: "Section \(i + 1): reading \(unsure) uncertain spine\(unsure == 1 ? "" : "s") again, closer") { _ in }
@@ -305,7 +331,9 @@ final class ScanPipeline {
                                                                      effort: careful, known: knownLines) { event in
                                 if case .heartbeat = event { Task { @MainActor in self.lastActivity = .now } }
                             }
-                            TileReadingCache.shared.store(tile.image, scan: SpineScan(books: checked, shelfLeft: ends.left, shelfRight: ends.right))
+                            TileReadingCache.shared.store(tile.image, scan: SpineScan(books: checked, shelfLeft: ends.left, shelfRight: ends.right,
+                                                                                       objects: withObjects ? objectReadings : nil,
+                                                                                       contents: withObjects ? contents : nil))
                             readings = checked
                         }
                         let span = tile.x1 - tile.x0
@@ -316,6 +344,14 @@ final class ScanPipeline {
                             let y1 = CGFloat(max(r.yTop, r.yBottom).clamped01)
                             return DraftBook(reading: r, box: CGRect(x: x0, y: y0, width: max(x1 - x0, 0.002), height: max(y1 - y0, 0.05)))
                         }
+                        let objects = objectReadings.map { o in
+                            let x0 = tile.x0 + CGFloat(min(o.xStart, o.xEnd).clamped01) * span
+                            let x1 = tile.x0 + CGFloat(max(o.xStart, o.xEnd).clamped01) * span
+                            let y0 = CGFloat(min(o.yTop, o.yBottom).clamped01)
+                            let y1 = CGFloat(max(o.yTop, o.yBottom).clamped01)
+                            return DraftObject(label: o.label, box: CGRect(x: x0, y: y0, width: max(x1 - x0, 0.004), height: max(y1 - y0, 0.05)),
+                                               colorHex: o.primaryColor, round: o.round)
+                        }
                         await self.update(i, log: "Section \(i + 1): \(books.count) spines identified") {
                             $0.phase = .done; $0.finishedAt = .now; $0.titles = readings.map(\.title)
                         }
@@ -323,7 +359,9 @@ final class ScanPipeline {
                         // the photo's own edges (a middle section can mistake a divider for a side).
                         let reading = SegmentReading(books: books,
                                                      left: tile.x0 < 0.01 ? ends.left.map { tile.x0 + CGFloat($0) * span } : nil,
-                                                     right: tile.x1 > 0.99 ? ends.right.map { tile.x0 + CGFloat($0) * span } : nil)
+                                                     right: tile.x1 > 0.99 ? ends.right.map { tile.x0 + CGFloat($0) * span } : nil,
+                                                     objects: objects,
+                                                     contents: contents.trimmingCharacters(in: .whitespaces).isEmpty ? [] : [contents])
                         return (i, .success(reading))
                     } catch {
                         let message = error.localizedDescription
@@ -341,6 +379,8 @@ final class ScanPipeline {
                 case .success(let r):
                     let s = allTiles[i].segment
                     results[s].books.append(contentsOf: r.books)
+                    results[s].objects.append(contentsOf: r.objects)
+                    results[s].contents.append(contentsOf: r.contents)
                     if let l = r.left { results[s].left = min(results[s].left ?? l, l) }
                     if let rt = r.right { results[s].right = max(results[s].right ?? rt, rt) }
                 case .failure(let error): failures.append(error.localizedDescription)
@@ -362,8 +402,9 @@ final class ScanPipeline {
     /// the photo's edges where the shelf runs on (or the ends look implausible).
     static func shelfEnds(_ r: SegmentReading, books: [DraftBook]) -> (Double, Double) {
         var x0 = r.left ?? 0, x1 = r.right ?? 1
-        if let lo = books.map(\.box.minX).min() { x0 = min(x0, lo) }
-        if let hi = books.map(\.box.maxX).max() { x1 = max(x1, hi) }
+        let boxes = books.map(\.box) + r.objects.map(\.box)
+        if let lo = boxes.map(\.minX).min() { x0 = min(x0, lo) }
+        if let hi = boxes.map(\.maxX).max() { x1 = max(x1, hi) }
         x0 = max(0, x0); x1 = min(1, x1)
         return x1 - x0 < 0.1 ? (0, 1) : (Double(x0), Double(x1))
     }
@@ -534,6 +575,47 @@ final class ScanPipeline {
 
     // MARK: Saving
 
+    /// Every object found, left to right through the photos.
+    var allObjects: [DraftObject] { segments.flatMap(\.objects) }
+
+    /// What the shelf holds, in Claude's words, when it found objects and no books.
+    var objectContents: String {
+        let words = segments.flatMap(\.contents).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // The description given most often; "Objects" when Claude gave none.
+        var tally: [String: (word: String, n: Int)] = [:]
+        for w in words { tally[w.lowercased(), default: (w, 0)].n += 1 }
+        return tally.values.max { $0.n < $1.n }?.word ?? "Objects"
+    }
+
+    /// A shelf photographed with objects and no books becomes a shelf that holds those objects,
+    /// drawn in place. A scan that found books clears any objects drawn before.
+    private func saveObjects(to shelf: Shelf, mode: SaveMode) {
+        let booksFound = segments.contains { $0.books.contains(where: \.include) }
+        if booksFound {
+            if mode == .replace { shelf.objects = nil }
+            return
+        }
+        guard AppSettings.drawObjects, !allObjects.isEmpty, mode == .replace || shelf.books.isEmpty else { return }
+        // Along the shelf in units of photo height, photo after photo, as books are laid out.
+        var existing = mode == .append ? (shelf.objects ?? ShelfObjects(units: 0, items: [])) : ShelfObjects(units: 0, items: [])
+        var offset = existing.units
+        for segment in segments {
+            let aspect = Double(segment.image.width) / Double(max(segment.image.height, 1))
+            let start = segment.shelfX0
+            for o in segment.objects {
+                existing.items.append(ShelfObject(label: o.label,
+                                                  x0: offset + max(Double(o.box.minX) - start, 0) * aspect,
+                                                  x1: offset + max(Double(o.box.maxX) - start, 0) * aspect,
+                                                  height: Double(o.box.height),
+                                                  color: o.colorHex, round: o.round))
+            }
+            offset += (segment.shelfX1 - segment.shelfX0) * aspect
+        }
+        existing.units = offset
+        shelf.objects = existing
+        if mode == .replace || shelf.contentsNote.isEmpty { shelf.contentsNote = objectContents }
+    }
+
     func save(to shelf: Shelf, mode: SaveMode, context: ModelContext) {
         // Earlier books that this scan found again are kept, with their records, and moved.
         let keptIDs = Set(segments.flatMap(\.books).filter(\.include).compactMap(\.existing))
@@ -577,6 +659,7 @@ final class ScanPipeline {
                 context.insert(book)
             }
         }
+        saveObjects(to: shelf, mode: mode)
         shelf.lastScanned = .now
         // Save first so deleted books (replace mode) are gone from `shelf.books` before renumbering.
         try? context.save()

@@ -27,6 +27,23 @@ struct SpineReading: Codable, Hashable, Sendable {
     }
 }
 
+/// Something on the shelf that is not a book, in the coordinate space of the image it was given.
+struct ObjectReading: Codable, Hashable, Sendable {
+    var label: String
+    var xStart: Double
+    var xEnd: Double
+    var yTop: Double
+    var yBottom: Double
+    var primaryColor: String
+    var round: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case label, round
+        case xStart = "x_start", xEnd = "x_end", yTop = "y_top", yBottom = "y_bottom"
+        case primaryColor = "primary_color"
+    }
+}
+
 enum ClaudeError: LocalizedError {
     case missingKey
     case http(Int, String)
@@ -88,6 +105,50 @@ struct ClaudeVisionService {
     stay correct. Do not include objects that are not books. Return only the JSON.
     """
 
+    /// Added when "Draw objects" is on: things that aren't books are listed too.
+    private static let objectsPrompt = """
+
+    Also list, in objects, each thing on the shelf that is not a book (a vase, a bowl, a clock, a \
+    box, a stack of records, a framed photograph, a plant), left to right, with the same kind of \
+    horizontal and vertical extent. label names it in one or two plain words. primary_color is its \
+    dominant color as hex. round is true for rounded things (vases, bowls, globes, pots), false for \
+    boxy ones. Leave out bookends and the shelf itself. contents describes, in one to three words, \
+    what the shelf holds when no books are visible (e.g. "Ceramics", "Records", "Photographs and \
+    objects"); when there are books, set it to an empty string.
+    """
+
+    private static let objectsSchemaProperties: [String: Any] = [
+        "objects": [
+            "type": "array",
+            "items": [
+                "type": "object",
+                "properties": [
+                    "label": ["type": "string"],
+                    "x_start": ["type": "number"],
+                    "x_end": ["type": "number"],
+                    "y_top": ["type": "number"],
+                    "y_bottom": ["type": "number"],
+                    "primary_color": ["type": "string"],
+                    "round": ["type": "boolean"]
+                ],
+                "required": ["label", "x_start", "x_end", "y_top", "y_bottom", "primary_color", "round"],
+                "additionalProperties": false
+            ]
+        ],
+        "contents": ["type": "string"]
+    ]
+
+    /// The response schema, with the objects list when asked for.
+    private static func responseSchema(objects: Bool) -> [String: Any] {
+        guard objects else { return schema }
+        var s = schema
+        var props = s["properties"] as? [String: Any] ?? [:]
+        props.merge(objectsSchemaProperties) { $1 }
+        s["properties"] = props
+        s["required"] = ["books", "shelf_left", "shelf_right", "objects", "contents"]
+        return s
+    }
+
     private static let schema: [String: Any] = [
         "type": "object",
         "properties": [
@@ -133,7 +194,7 @@ struct ClaudeVisionService {
     /// shelf, so a spine that is one of them can be matched instead of identified afresh.
     /// `closeUp` tells Claude the image is an enlarged part of the shelf.
     func readSpines(jpeg: Data, ocrHints: [String], effort: String? = nil, known: [String] = [],
-                    closeUp: Bool = false,
+                    closeUp: Bool = false, objects: Bool = false,
                     onEvent: @escaping @Sendable (SpineStreamEvent) -> Void = { _ in }) async throws -> SpineScan {
         guard !apiKey.isEmpty else { throw ClaudeError.missingKey }
 
@@ -157,12 +218,12 @@ struct ClaudeVisionService {
             "model": model,
             "max_tokens": 32000,
             "stream": true,
-            "system": Self.systemPrompt,
+            "system": objects ? Self.systemPrompt + Self.objectsPrompt : Self.systemPrompt,
             // Summarized thinking costs nothing extra and lets the app show what Claude is examining.
             "thinking": ["type": "adaptive", "display": "summarized"],
             "output_config": [
                 "effort": effort ?? self.effort,
-                "format": ["type": "json_schema", "schema": Self.schema]
+                "format": ["type": "json_schema", "schema": Self.responseSchema(objects: objects)]
             ],
             "messages": [[
                 "role": "user",
@@ -261,12 +322,17 @@ struct ClaudeVisionService {
             let books: [SpineReading]
             let shelfLeft: Double?
             let shelfRight: Double?
-            enum CodingKeys: String, CodingKey { case books, shelfLeft = "shelf_left", shelfRight = "shelf_right" }
+            let objects: [ObjectReading]?
+            let contents: String?
+            enum CodingKeys: String, CodingKey {
+                case books, objects, contents, shelfLeft = "shelf_left", shelfRight = "shelf_right"
+            }
         }
         do {
             let e = try JSONDecoder().decode(Envelope.self, from: textData)
             func edge(_ v: Double?) -> Double? { v.flatMap { $0 >= 0 && $0 <= 1 ? $0 : nil } }
-            return SpineScan(books: e.books, shelfLeft: edge(e.shelfLeft), shelfRight: edge(e.shelfRight))
+            return SpineScan(books: e.books, shelfLeft: edge(e.shelfLeft), shelfRight: edge(e.shelfRight),
+                             objects: objects ? (e.objects ?? []) : nil, contents: e.contents)
         } catch {
             throw ClaudeError.badResponse("Couldn't read the results: \(text.prefix(120))")
         }
@@ -322,6 +388,10 @@ struct SpineScan: Codable, Sendable {
     var books: [SpineReading]
     var shelfLeft: Double?
     var shelfRight: Double?
+    /// Things that aren't books; nil when they weren't asked for.
+    var objects: [ObjectReading]? = nil
+    /// What the shelf holds when it has no books (e.g. "Ceramics"); empty or nil otherwise.
+    var contents: String? = nil
 }
 
 /// Progress reported while a spine-reading request streams.

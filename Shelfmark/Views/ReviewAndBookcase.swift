@@ -406,7 +406,7 @@ struct BookcaseFullView: View {
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.black.opacity(0.45))
                 if shelf.holdsNonBooks {
-                    NonBookShelfFill(note: shelf.contentsNote)
+                    NonBookShelfFill(note: shelf.contentsNote, objects: shelf.drawnObjects)
                 } else if books.isEmpty {
                     Text("not scanned").font(Theme.mono(11)).foregroundStyle(Theme.inkMuted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -440,10 +440,42 @@ func deleteShelfMessage(_ shelf: Shelf) -> String {
     return contents + renumber
 }
 
-/// Hatched fill with a label, for a shelf holding something other than books.
+/// Hatched fill with a label, for a shelf holding something other than books. When the objects
+/// on it were read (and "Draw objects" is on), they are drawn in place instead, like books.
 struct NonBookShelfFill: View {
     let note: String
+    var objects: [PlacedObject] = []
     var body: some View {
+        if objects.isEmpty { hatch } else { drawn }
+    }
+
+    private var drawn: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                ForEach(objects) { o in
+                    let f = o.frame(shelfWidth: geo.size.width, shelfHeight: geo.size.height)
+                    ObjectSwatch(colorHex: o.colorHex, label: o.label, round: o.round,
+                                 width: f.width, height: f.height)
+                        .offset(x: f.minX)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
+            .overlay(alignment: .topLeading) {
+                if geo.size.height >= 30 {
+                    Text(note.uppercased())
+                        .font(Theme.mono(9, weight: .bold))
+                        .foregroundStyle(Theme.inkMuted)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Theme.ground.opacity(0.7), in: Capsule())
+                        .padding(4)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(note): \(objects.map(\.label).joined(separator: ", "))")
+    }
+
+    private var hatch: some View {
         ZStack {
             Canvas { ctx, size in
                 var p = Path()
@@ -504,7 +536,7 @@ struct ShelfContentsEditor: View {
                 if shelf.holdsNonBooks {
                     Section {
                         Button("This shelf holds books again") {
-                            shelf.contentsNote = ""
+                            shelf.contentsNote = ""; shelf.objects = nil
                             try? context.save()
                             dismiss()
                         }

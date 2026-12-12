@@ -115,6 +115,9 @@ final class Shelf {
     var lastScanned: Date?
     /// What the shelf holds when it isn't books (e.g. "Records", "Ceramics", "Empty").
     var contentsNote: String = ""
+    /// The objects on a shelf that holds no books, as JSON (`ShelfObjects`), so they can be drawn
+    /// like books. Empty when none were read.
+    var objectsJSON: String = ""
 
     @Relationship(deleteRule: .cascade, inverse: \ShelfPhoto.shelf)
     var photos: [ShelfPhoto] = []
@@ -131,6 +134,27 @@ final class Shelf {
 
     var label: String { "\(bookcase?.code ?? "?")-\(number)" }
     var holdsNonBooks: Bool { !contentsNote.isEmpty }
+
+    /// The objects read on this shelf, if any.
+    var objects: ShelfObjects? {
+        get {
+            guard !objectsJSON.isEmpty, let data = objectsJSON.data(using: .utf8),
+                  let o = try? JSONDecoder().decode(ShelfObjects.self, from: data), !o.items.isEmpty else { return nil }
+            return o
+        }
+        set {
+            guard let newValue, !newValue.items.isEmpty,
+                  let data = try? JSONEncoder().encode(newValue) else { objectsJSON = ""; return }
+            objectsJSON = String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    /// The objects to draw on this shelf, placed like books: only on a shelf that holds no books,
+    /// and only with "Draw objects" on in Settings.
+    var drawnObjects: [PlacedObject] {
+        guard AppSettings.drawObjects, holdsNonBooks, books.isEmpty, let o = objects else { return [] }
+        return o.placed
+    }
 
     /// Re-numbers books left to right: by photo segment, then by horizontal position in that photo.
     func renumberBooks() {
@@ -429,6 +453,53 @@ extension Book {
         guard measured.contains(where: { $0 == nil }) else { return measured.map { $0 ?? .zero } }
         let fallback = medianScanSize(of: measured.compactMap { $0 })
         return measured.map { $0 ?? fallback }
+    }
+}
+
+/// Something other than a book standing on a shelf: a vase, a record box, a clock. Horizontal
+/// values run along the shelf in units of photo height, as in `ShelfGeometry`.
+struct ShelfObject: Codable, Hashable, Sendable {
+    var label: String
+    var x0: Double
+    var x1: Double
+    /// Fraction of the shelf opening's height.
+    var height: Double
+    var color: String
+    /// Rounded things (vases, bowls, globes) are drawn with rounded corners.
+    var round: Bool
+}
+
+/// The objects on one shelf, and the shelf's width in units of photo height.
+struct ShelfObjects: Codable, Hashable, Sendable {
+    var units: Double
+    var items: [ShelfObject]
+
+    /// Each object as fractions of the shelf's inner width, left to right.
+    var placed: [PlacedObject] {
+        let total = max(units, items.map(\.x1).max() ?? 0, 0.001)
+        return items.sorted { $0.x0 < $1.x0 }.enumerated().map { i, o in
+            let x0 = min(max(o.x0, 0), total)
+            return PlacedObject(id: i, label: o.label, x: CGFloat(x0 / total),
+                                width: CGFloat(max(min(o.x1, total) - x0, 0) / total),
+                                height: CGFloat(min(max(o.height, 0.05), 1)), colorHex: o.color, round: o.round)
+        }
+    }
+}
+
+/// One object placed on its shelf drawing, in the same terms as `PlacedSpine`.
+struct PlacedObject: Identifiable, Hashable {
+    let id: Int
+    let label: String
+    let x: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+    let colorHex: String
+    let round: Bool
+
+    func frame(shelfWidth: CGFloat, shelfHeight: CGFloat, minWidth: CGFloat = 2) -> CGRect {
+        let w = max(width * shelfWidth, minWidth)
+        let h = height * shelfHeight
+        return CGRect(x: x * shelfWidth, y: shelfHeight - h, width: w, height: h)
     }
 }
 

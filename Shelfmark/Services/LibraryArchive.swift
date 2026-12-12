@@ -39,6 +39,8 @@ struct LibraryArchive: Codable {
         var contentsNote: String
         var photos: [ArchivedPhoto]
         var books: [ArchivedBook]
+        /// Objects drawn on a shelf without books (JSON); absent in older archives.
+        var objects: String? = nil
     }
 
     struct ArchivedPhoto: Codable {
@@ -97,7 +99,8 @@ struct LibraryArchive: Codable {
                                           pixelHeight: $0.pixelHeight, capturedAt: $0.capturedAt, fromVideo: $0.fromVideo,
                                           shelfX0: $0.shelfX0, shelfX1: $0.shelfX1)
                         },
-                        books: shelf.orderedBooks.map(archived))
+                        books: shelf.orderedBooks.map(archived),
+                        objects: shelf.objectsJSON.isEmpty ? nil : shelf.objectsJSON)
                 })
         }
         let roomList = try context.fetch(FetchDescriptor<Room>(sortBy: [SortDescriptor(\.sortOrder)]))
@@ -177,6 +180,7 @@ struct LibraryArchive: Codable {
                 let shelf = Shelf(number: s.number)
                 shelf.lastScanned = s.lastScanned
                 shelf.contentsNote = s.contentsNote
+                shelf.objectsJSON = s.objects ?? ""
                 shelf.bookcase = bc
                 context.insert(shelf)
 

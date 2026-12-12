@@ -343,7 +343,7 @@ struct BookcaseElevation: View {
             // Back of the shelf bay.
             Rectangle().fill(Color.black.opacity(isTargetShelf ? 0.25 : 0.45))
             if shelf.holdsNonBooks {
-                NonBookShelfFill(note: shelf.contentsNote)
+                NonBookShelfFill(note: shelf.contentsNote, objects: shelf.drawnObjects)
             } else if books.isEmpty {
                 Text("shelf \(shelf.number) · not scanned")
                     .font(Theme.mono(10 * min(zoom, 1.3)))

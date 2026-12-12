@@ -490,7 +490,20 @@ struct BookcasePicker: View {
         let on = selected == shelf
         return ZStack(alignment: .bottomLeading) {
             Rectangle().fill(on ? Theme.signalSoft : Color.black.opacity(0.55))
-            if shelf.holdsNonBooks {
+            if shelf.holdsNonBooks && !shelf.drawnObjects.isEmpty {
+                GeometryReader { geo in
+                    ZStack(alignment: .bottomLeading) {
+                        ForEach(shelf.drawnObjects) { o in
+                            let frame = o.frame(shelfWidth: geo.size.width, shelfHeight: geo.size.height)
+                            RoundedRectangle(cornerRadius: o.round ? min(frame.width, frame.height) * 0.4 : 0)
+                                .fill(Color(UIColor(hex: o.colorHex) ?? .gray))
+                                .frame(width: frame.width, height: frame.height)
+                                .offset(x: frame.minX)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
+                }
+            } else if shelf.holdsNonBooks {
                 GreyHatch(note: shelf.contentsNote)
             } else if spines.isEmpty {
                 Text("not scanned")

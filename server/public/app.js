@@ -835,12 +835,44 @@ function viewGenre(main, genre) {
 /* ============================================================
    Finder: every bookcase drawn as an elevation, on a zoomable canvas
    ============================================================ */
+/** The objects read on a shelf without books (set on the iPhone with "Draw objects"), placed like books. */
+function shelfObjects(shelf) {
+  if (!shelf.objects || !shelf.contentsNote || booksOn(shelf).length) return [];
+  try {
+    const o = JSON.parse(shelf.objects);
+    const items = Array.isArray(o.items) ? o.items : [];
+    const total = Math.max(o.units || 0, ...items.map((i) => i.x1 || 0), 0.001);
+    return items.slice().sort((a, b) => a.x0 - b.x0).map((i) => {
+      const x0 = Math.min(Math.max(i.x0 || 0, 0), total);
+      return { label: i.label || "", x: x0 / total, w: Math.max(Math.min(i.x1 || 0, total) - x0, 0) / total,
+        h: Math.min(Math.max(i.height || 0, 0.05), 1), color: /^#[0-9a-f]{6}$/i.test(i.color || "") ? i.color : "#555", round: !!i.round };
+    });
+  } catch { return []; }
+}
+
+function objectsHTML(shelf, innerW, shelfH) {
+  const objs = shelfObjects(shelf);
+  if (!objs.length) return "";
+  return `<span class="objnote">${esc(shelf.contentsNote.toUpperCase())}</span>` + objs.map((o) => {
+    const w = Math.max(o.w * innerW, 2), h = o.h * shelfH;
+    const r = o.round ? Math.min(w, h) * 0.4 : 2;
+    const label = w >= 24 && h >= 24 ? `<span>${esc(o.label)}</span>` : "";
+    return `<div class="obj" title="${esc(o.label)}" style="left:${(o.x * innerW).toFixed(2)}px;width:${w.toFixed(2)}px;height:${h.toFixed(2)}px;background:${o.color};border-radius:${r.toFixed(1)}px;color:${readableOn(o.color)}">${label}</div>`;
+  }).join("");
+}
+
+function readableOn(hex) {
+  const n = parseInt(hex.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6 ? "#000" : "#fff";
+}
+
 function shelfHTML(shelf, bc, innerW, shelfH, target) {
   const list = booksOn(shelf);
   const hot = target && target.shelfUid === shelf.uid;
+  const objects = objectsHTML(shelf, innerW, shelfH);
   return `<div class="shelf ${hot ? "hot" : ""}" style="height:${shelfH}px">
     <span class="num">${shelf.number}</span>
-    ${shelf.contentsNote ? `<div class="hatch"><span>${esc(shelf.contentsNote.toUpperCase())}</span></div>` : list.length ? "" : `<div class="empty">shelf ${shelf.number} · not scanned</div>`}
+    ${objects || (shelf.contentsNote ? `<div class="hatch"><span>${esc(shelf.contentsNote.toUpperCase())}</span></div>` : list.length ? "" : `<div class="empty">shelf ${shelf.number} · not scanned</div>`)}
     ${shelfLayout(shelf, innerW, shelfH).map(({ b, left, width: w, height: h }) => {
       const hit = target && b.uid === target.uid;
       return `<div style="position:absolute;bottom:0;left:${left.toFixed(2)}px;display:flex;align-items:flex-end;${hit ? "z-index:4" : ""}">${spine(b, w, h, { cls: hit ? "hit" : "" })}${hit ? `<div class="ring"></div><div class="flag" style="bottom:${h + 6}px"><b>${address(b)}</b><i></i><u></u></div>` : ""}</div>`;

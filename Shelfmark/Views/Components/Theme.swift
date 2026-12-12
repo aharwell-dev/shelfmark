@@ -113,6 +113,40 @@ struct SpineSwatch: View {
     }
 }
 
+/// Something other than a book drawn on a shelf in the same manner as a spine: its measured
+/// color, the same shading and shadow, rounded for rounded things, named when there is room.
+struct ObjectSwatch: View {
+    let colorHex: String
+    var label: String = ""
+    var round = false
+    var width: CGFloat = 40
+    var height: CGFloat = 60
+
+    var body: some View {
+        let base = Color(hex: colorHex, fallback: Theme.panelRaised)
+        let radius = round ? min(width, height) * 0.4 : 2
+        let fontSize = min(11, height * 0.22, width * 0.22)
+        RoundedRectangle(cornerRadius: radius)
+            .fill(base)
+            .overlay(LinearGradient(colors: [.white.opacity(0.12), .clear, .black.opacity(0.2)],
+                                    startPoint: .leading, endPoint: .trailing))
+            .overlay {
+                if !label.isEmpty && fontSize >= 6 && width >= 24 {
+                    Text(label)
+                        .font(.system(size: fontSize, weight: .bold))
+                        .foregroundStyle(Color.readable(onHex: colorHex))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.7)
+                        .padding(3)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: radius))
+            .frame(width: width, height: height)
+            .shadow(color: .black.opacity(0.4), radius: 1, x: 1, y: 0)
+    }
+}
+
 extension Color {
     /// The lettering color for a spine: the color read from the book when it contrasts
     /// enough with the spine, otherwise black or white.

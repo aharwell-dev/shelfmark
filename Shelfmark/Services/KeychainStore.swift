@@ -48,6 +48,12 @@ enum AppSettings {
         set { UserDefaults.standard.set(newValue, forKey: "claudeModel") }
     }
 
+    /// Read the objects on shelves that hold no books, and draw them in the books' style.
+    static var drawObjects: Bool {
+        get { UserDefaults.standard.bool(forKey: "drawShelfObjects") }
+        set { UserDefaults.standard.set(newValue, forKey: "drawShelfObjects") }
+    }
+
     /// Smaller, cheaper model for simple jobs: bookcase descriptions, class-number suggestions and
     /// interpreting catalog questions. Spine reading and catalog research use `model`.
     static var fastModel: String {

@@ -196,6 +196,9 @@ label.check input { accent-color: var(--signal); }
 .shelf .empty { position: absolute; inset: 0; display: grid; place-items: center; font: 500 10px var(--mono); color: var(--muted); }
 .hatch { position: absolute; inset: 0; background: repeating-linear-gradient(45deg, rgba(255,255,255,.07) 0 1px, transparent 1px 10px); display: grid; place-items: center; }
 .hatch span { font: 700 11px var(--mono); color: var(--muted); background: rgba(14,14,16,.7); padding: 4px 10px; border-radius: 20px; }
+.shelf .obj { position: absolute; bottom: 0; box-shadow: 1px 0 1px rgba(0,0,0,.4); background-image: linear-gradient(90deg, rgba(255,255,255,.12), transparent 50%, rgba(0,0,0,.2)); display: grid; place-items: center; overflow: hidden; }
+.shelf .obj span { font: 700 9px/1.1 system-ui, sans-serif; text-align: center; padding: 2px; }
+.shelf .objnote { position: absolute; top: 4px; left: 4px; z-index: 1; font: 700 9px var(--mono); color: var(--muted); background: rgba(14,14,16,.7); padding: 2px 6px; border-radius: 20px; }
 .dimbooks .sw { opacity: .42; filter: saturate(.15); }
 .dimbooks .sw.hit { opacity: 1; filter: none; transform: scale(1.12); transform-origin: bottom; z-index: 3; box-shadow: 0 0 14px rgba(255,90,31,.95), 0 0 0 3px var(--signal); }
 .shelf .sw { cursor: pointer; transition: opacity .4s, filter .4s, transform .4s; }

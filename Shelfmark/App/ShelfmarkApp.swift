@@ -144,7 +144,7 @@ func clearShelf(_ shelf: Shelf, context: ModelContext, router: Router) {
     if router.reviewShelf == shelf { router.reviewShelf = nil }
     for book in shelf.books { context.delete(book) }
     for photo in shelf.photos { context.delete(photo) }
-    shelf.contentsNote = ""
+    shelf.contentsNote = ""; shelf.objects = nil
     shelf.lastScanned = nil
     try? context.save()
 }

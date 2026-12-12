@@ -397,7 +397,7 @@ final class SyncManager {
         }
         for s in (try? context.fetch(FetchDescriptor<Shelf>())) ?? [] {
             add("shelf", s.uid, ["bookcaseUid": s.bookcase?.uid ?? "", "number": s.number,
-                                 "lastScanned": s.lastScanned.map { ms($0) as Any } ?? NSNull(), "contentsNote": s.contentsNote])
+                                 "lastScanned": s.lastScanned.map { ms($0) as Any } ?? NSNull(), "contentsNote": s.contentsNote, "objects": s.objectsJSON])
         }
         for p in (try? context.fetch(FetchDescriptor<ShelfPhoto>())) ?? [] {
             add("photo", p.uid, ["shelfUid": p.shelf?.uid ?? "", "order": p.order, "pixelWidth": p.pixelWidth,
@@ -502,6 +502,7 @@ final class SyncManager {
                 }()
                 x.number = int(d, "number")
                 x.contentsNote = str(d, "contentsNote")
+                x.objectsJSON = str(d, "objects")
                 if let t = (d["lastScanned"] as? NSNumber)?.doubleValue { x.lastScanned = Date(timeIntervalSince1970: t / 1000) }
                 x.bookcase = cases[str(d, "bookcaseUid")] ?? x.bookcase
 

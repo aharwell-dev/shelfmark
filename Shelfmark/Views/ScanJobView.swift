@@ -42,7 +42,15 @@ struct ScanJobView: View {
         .sheet(item: $contentsShelf, onDismiss: {
             // Once the shelf is described, this scan has nothing left to save.
             if let shelf = context.model(for: job.shelfID) as? Shelf, shelf.holdsNonBooks {
-                queue.remove(job)
+                if pipeline.allBooks.isEmpty && AppSettings.drawObjects && !pipeline.allObjects.isEmpty {
+                    // Keep the objects found, under the user's own description.
+                    let note = shelf.contentsNote
+                    queue.save(job, context: context, router: router)
+                    shelf.contentsNote = note
+                    try? context.save()
+                } else {
+                    queue.remove(job)
+                }
                 dismiss()
             }
         }) { ShelfContentsEditor(shelf: $0) }
@@ -55,10 +63,25 @@ struct ScanJobView: View {
 
     @MainActor private var review: some View {
         let included = pipeline.allBooks.filter(\.include).count
+        let objects = pipeline.allBooks.isEmpty && AppSettings.drawObjects ? pipeline.allObjects : []
         return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if pipeline.allBooks.isEmpty {
+                    if !objects.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("No books here: \(pipeline.objectContents.lowercased()).", systemImage: "cube.transparent").font(.headline)
+                            Text(objects.map(\.label).joined(separator: " · "))
+                                .font(.footnote).foregroundStyle(Theme.ink)
+                            Text("Saving marks shelf \(job.shelfLabel) as holding \(pipeline.objectContents.lowercased()) and draws these \(objects.count) objects in place on the shelf.")
+                                .font(.footnote).foregroundStyle(Theme.inkMuted)
+                            Button("Describe it differently") {
+                                contentsShelf = context.model(for: job.shelfID) as? Shelf
+                            }
+                            .buttonStyle(SignalButtonStyle(filled: false))
+                        }
+                        .padding(12)
+                        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 12))
+                    } else if pipeline.allBooks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("No books were found on this shelf.", systemImage: "books.vertical").font(.headline)
                             Text("If it holds something else, say what, and the finding aid will show it.")
@@ -113,7 +136,7 @@ struct ScanJobView: View {
                         queue.save(job, context: context, router: router)
                         dismiss()
                     } label: {
-                        Text("Save \(included) books")
+                        Text(objects.isEmpty ? "Save \(included) books" : "Save \(objects.count) objects")
                     }
                     .buttonStyle(SignalButtonStyle())
                     Button {
@@ -128,7 +151,7 @@ struct ScanJobView: View {
                     }
                     .buttonStyle(SignalButtonStyle(filled: false))
                 }
-                .disabled(included == 0)
+                .disabled(included == 0 && objects.isEmpty)
                 Text(job.mode == .replace ? "Replaces anything previously cataloged on this shelf." : "Adds to the right end of this shelf.")
                     .font(.caption2).foregroundStyle(Theme.inkMuted)
             }
