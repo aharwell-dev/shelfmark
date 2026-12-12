@@ -8,7 +8,7 @@ settings:
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    DEVELOPMENT_TEAM: ""          # set your Apple team ID here or in Xcode
+    DEVELOPMENT_TEAM: G68T88PA9S
 targets:
   Shelfmark:
     type: application
