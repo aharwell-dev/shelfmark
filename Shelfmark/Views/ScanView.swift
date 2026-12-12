@@ -26,6 +26,10 @@ struct ScanView: View {
     @State private var toast: String?
     @State private var framing: Framing?
     @State private var contentsShelf: Shelf?
+    @State private var showCamera = false
+    /// What the camera captured, handed to framing once the camera has closed.
+    @State private var captured: CameraPicker.Result?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -69,6 +73,19 @@ struct ScanView: View {
                 ScanJobView(job: job)
             }
             .sheet(item: $contentsShelf) { ShelfContentsEditor(shelf: $0) }
+            .fullScreenCover(isPresented: $showCamera, onDismiss: {
+                switch captured {
+                case .photo(let img): framing = Framing(source: .photos([img]))
+                case .video(let url): beginVideoFraming(url)
+                case nil: break
+                }
+                captured = nil
+            }) {
+                ShelfCameraScreen(title: "Shelf \(selectedShelf?.label ?? "")") { result in
+                    captured = result
+                    showCamera = false
+                }
+            }
             .fullScreenCover(item: $framing) { f in
                 ShelfBoundsView(image: f.currentImage, verticalOnly: f.isVideo,
                                 title: "Frame shelf \(selectedShelf?.label ?? "")",
@@ -111,9 +128,16 @@ struct ScanView: View {
                     if let start { choose(room: start) }
                 }
                 if selectedShelf == nil { selectedShelf = selectedCase?.orderedShelves.first }
+                if router.tab == .scan { ShelfCameraEngine.shared.warmUp() }
+            }
+            // Keep the camera ready only while Scan is showing.
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active && router.tab == .scan { ShelfCameraEngine.shared.warmUp() }
+                if phase == .background { ShelfCameraEngine.shared.coolDown() }
             }
             // Coming over from a room in Library: start in that room.
             .onChange(of: router.tab) { _, tab in
+                if tab == .scan { ShelfCameraEngine.shared.warmUp() } else { ShelfCameraEngine.shared.coolDown() }
                 if tab == .scan, let room = alive(router.currentRoom), room != activeRoom { choose(room: room) }
             }
         }
@@ -334,16 +358,11 @@ struct ScanView: View {
         }
     }
 
-    /// Opens the system camera from UIKit. Each shot closes the camera completely, so it is
-    /// released for the next capture and for other apps.
+    /// Opens Shelfmark's own camera, which is already running while Scan is open, so the
+    /// picture appears at once.
     @MainActor private func presentCamera() {
-        CameraPresenter.present { result in
-            switch result {
-            case .photo(let img): framing = Framing(source: .photos([img]))
-            case .video(let url): beginVideoFraming(url)
-            case nil: break
-            }
-        }
+        ShelfCameraEngine.shared.warmUp()
+        showCamera = true
     }
 
     /// Adds the capture to the background queue and moves on to the next shelf,
