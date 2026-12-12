@@ -2,22 +2,26 @@
 // catalog research with web search. Uses the official Anthropic SDK; the key stays on the server.
 import Anthropic from "@anthropic-ai/sdk";
 
+import { recordUsage } from "./usage.js";
+
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-5";
+/** Smaller model for simple jobs: interpreting search questions and suggesting class numbers. */
+export const FAST_MODEL = process.env.FAST_MODEL || "claude-haiku-5-5";
 let client = null;
 export const claudeAvailable = () => !!(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
 const getClient = () => (client ||= new Anthropic());
 
 export class ClaudeUnavailable extends Error {}
 
-/** One request with server-side refusal fallback; returns the full message. */
-async function create(params) {
+/**
+ * One request; returns the full message and records its token usage under `feature`.
+ * Server-side refusal fallback is on except for Haiku, which has none.
+ */
+async function create(params, { feature, model = MODEL } = {}) {
   if (!claudeAvailable()) throw new ClaudeUnavailable("The server has no Claude API key configured (ANTHROPIC_API_KEY).");
-  const message = await getClient().beta.messages.create({
-    model: MODEL,
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    ...params,
-  });
+  const fallback = model.startsWith("claude-haiku") ? {} : { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" };
+  const message = await getClient().beta.messages.create({ model, ...fallback, ...params });
+  recordUsage(feature || "other", message.model || model, message.usage);
   if (message.stop_reason === "refusal") throw new Error("The request was declined.");
   return message;
 }
@@ -45,8 +49,11 @@ const searchSchema = {
   additionalProperties: false,
 };
 
-/** `catalog` is one numbered line per book; returns { interpretation, results: [{ index, reason }] }. */
-export async function askCatalog(query, catalog) {
+/**
+ * `catalog` is one numbered line per book; returns { interpretation, results: [{ index, reason }] }.
+ * With `cache`, the catalog is marked for prompt caching (worth it only when the same full catalog is sent each time).
+ */
+export async function askCatalog(query, catalog, { cache = true } = {}) {
   const message = await create({
     max_tokens: 8000,
     system: [
@@ -58,11 +65,11 @@ export async function askCatalog(query, catalog) {
         "red one\"), locations (\"on bookcase B\"), and related subjects all count. Use your knowledge of the books " +
         "themselves, not just the words in the catalog. If nothing matches, return an empty list. In interpretation, " +
         "restate in a few words what you searched for." },
-      { type: "text", text: "CATALOG\n" + catalog, cache_control: { type: "ephemeral" } },
+      { type: "text", text: "CATALOG\n" + catalog, ...(cache ? { cache_control: { type: "ephemeral" } } : {}) },
     ],
     output_config: { effort: "low", format: { type: "json_schema", schema: searchSchema } },
     messages: [{ role: "user", content: query }],
-  });
+  }, { feature: "search", model: FAST_MODEL });
   return parseStructured(message);
 }
 
@@ -90,7 +97,7 @@ export async function readCover(base64, mediaType) {
         "year, and ISBN if printed (digits only). Use notes for anything that distinguishes the edition (series, format, " +
         "printing). Leave unknown fields empty." },
     ] }],
-  });
+  }, { feature: "cover" });
   return parseStructured(message);
 }
 
@@ -126,7 +133,10 @@ a local number itself).
 - Subject headings in LCSH form with " -- " between subdivisions, e.g. "City planning -- United States".
 - author_heading in LC name-authority form, e.g. "Jacobs, Jane, 1916-2006".
 - Never fabricate an ISBN or LCCN; leave a field empty if you cannot verify it.
-Set found to false only if you cannot identify the book at all.`;
+Set found to false only if you cannot identify the book at all.
+
+Be economical: stop searching as soon as you have one catalog record that matches this book, and record it \
+immediately; do not look for confirmation from further sources.`;
 
 const recordTool = {
   name: "record_catalog_entry",
@@ -175,13 +185,13 @@ export async function researchBook(clues, partial = {}) {
       system: LIBRARIAN,
       output_config: { effort: "medium" },
       tools: [
-        { type: "web_search_20260209", name: "web_search", max_uses: 6 },
-        { type: "web_fetch_20260209", name: "web_fetch", max_uses: 4 },
+        { type: "web_search_20260209", name: "web_search", max_uses: 3 },
+        { type: "web_fetch_20260209", name: "web_fetch", max_uses: 2 },
         recordTool,
       ],
       tool_choice: { type: "auto" },
       messages,
-    });
+    }, { feature: "research" });
     const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_catalog_entry");
     if (call) {
       const x = call.input;
@@ -237,10 +247,10 @@ export async function suggestBooks({ title, authors, publisher, keywords, isbn }
     const message = await create({
       max_tokens: 8000,
       output_config: { effort: "medium" },
-      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 5 }, suggestTool],
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 3 }, suggestTool],
       tool_choice: { type: "auto" },
       messages,
-    });
+    }, { feature: "suggest" });
     const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_possible_books");
     if (call) return (call.input.books || []).slice(0, 5);
     if (message.stop_reason !== "pause_turn") return [];
@@ -289,10 +299,10 @@ export async function suggestClassNumbers(book, subjects) {
     const message = await create({
       max_tokens: 4000,
       output_config: { effort: "low" },
-      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 4 }, classTool],
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 2 }, classTool],
       tool_choice: { type: "auto" },
       messages,
-    });
+    }, { feature: "classNumber", model: FAST_MODEL });
     const call = message.content.find((b) => b.type === "tool_use" && b.name === "record_class_numbers");
     if (call) return call.input.numbers || [];
     if (message.stop_reason !== "pause_turn") return [];

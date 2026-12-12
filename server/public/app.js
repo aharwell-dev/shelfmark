@@ -1223,7 +1223,36 @@ function viewSettings(main) {
           ? `<span class="muted">Current</span>` : `<button class="btn ghost small" data-act="switch-library" data-library="${esc(a.libraryId)}">Switch</button>`}</div>`).join("")}
         <p class="muted" style="font-size:14px;line-height:1.55;margin-top:12px">Each library on your iPhone is separate. To add one here, switch to it on the iPhone, tap Sign in a browser under Settings › Web companion, and enter the code.</p>
         <button class="btn ghost" style="margin-top:12px" data-act="add-library">Add a library</button></div>
+      <div class="card" id="usage-card"><div class="label" style="margin-bottom:10px">Claude usage</div><p class="muted" style="font-size:14px">Loading…</p></div>
     </div></div>`;
+  loadUsage();
+}
+
+const USAGE_FEATURES = { scan: "Spine reading", research: "Catalog research", suggest: "Identify suggestions", cover: "Cover reading",
+                         search: "Ask search", classNumber: "Call number suggestions", synopsis: "Bookcase descriptions" };
+const usdApprox = (n) => (n == null ? "—" : n > 0 && n < 0.01 ? "<$0.01" : `$${n.toFixed(2)}`);
+const tokenCount = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+
+/** Fills the Usage card: tokens and approximate cost of the Claude calls made through this server for this library. */
+async function loadUsage(period = "thisMonth") {
+  const card = $("#usage-card"); if (!card) return;
+  let u;
+  try { u = await api("/api/usage"); } catch (e) { card.querySelector("p").textContent = `Couldn't load usage: ${e.message}`; return; }
+  if (!$("#usage-card")) return;
+  const p = u.periods[period];
+  const rows = Object.entries(p.features).sort((a, b) => b[1].cost - a[1].cost);
+  card.innerHTML = `<div class="label" style="margin-bottom:10px">Claude usage</div>
+    <div class="seg" style="margin-bottom:12px">${[["thisMonth", "This month"], ["lastMonth", "Last month"], ["allTime", "All time"]]
+      .map(([k, l]) => `<button data-period="${k}" class="${k === period ? "on" : ""}">${l}</button>`).join("")}</div>
+    <dl class="kv"><dt>≈ COST</dt><dd><b>${usdApprox(p.total.cost)}</b></dd><dt>CALLS</dt><dd>${p.total.calls}</dd>
+      <dt>TOKENS</dt><dd>${tokenCount(p.total.input + p.total.cacheRead + p.total.cacheWrite)} in · ${tokenCount(p.total.output)} out</dd>
+      <dt>WEB SEARCHES</dt><dd>${p.total.searches}</dd><dt>PER LOOKUP</dt><dd>${usdApprox(p.perLookup)}</dd></dl>
+    ${rows.length ? `<table class="usage">
+      <tr><th>Feature</th><th>Calls</th><th>Tokens</th><th class="num">≈ Cost</th></tr>
+      ${rows.map(([f, t]) => `<tr><td>${esc(USAGE_FEATURES[f] || f)}</td><td>${t.calls}</td><td>${tokenCount(t.input + t.cacheRead + t.cacheWrite + t.output)}</td><td class="num">${usdApprox(t.cost)}</td></tr>`).join("")}</table>`
+      : `<p class="muted" style="font-size:14px;margin-top:12px">No Claude calls in this period.</p>`}
+    <p class="muted" style="font-size:12px;line-height:1.5;margin-top:12px">Calls made through this server, at list prices; scans and lookups made on the iPhone are counted in the app. Costs are estimates, not a bill.</p>`;
+  card.querySelectorAll("[data-period]").forEach((b) => b.addEventListener("click", () => loadUsage(b.dataset.period)));
 }
 
 /* ============================================================
@@ -1442,6 +1471,14 @@ function openIdentify(uid) {
 
     const upload = async (file) => {
       if (!file) return;
+      // An ISBN barcode on the back cover identifies the book without Claude (in browsers that can read barcodes).
+      const isbn = await isbnFromBarcode(file);
+      if (isbn) {
+        form.isbn.value = isbn; form.title.value = ""; form.authors.value = ""; form.publisher.value = ""; form.keywords.value = "";
+        status(`Read ISBN ${isbn} from the barcode.`);
+        await search();
+        if (m.querySelector("[data-cand]")) return;
+      }
       status("Reading the cover… this can take up to a minute.", true);
       try {
         const res = await api("/api/identify-cover", { method: "POST", body: file, raw: true });
@@ -1469,6 +1506,18 @@ function openIdentify(uid) {
       close(); toast("Book updated");
     });
   });
+}
+
+/** The ISBN in a photo's EAN-13 barcode (978/979…), using the browser's barcode reader where there is one. */
+async function isbnFromBarcode(file) {
+  if (!("BarcodeDetector" in window)) return "";
+  try {
+    const formats = await BarcodeDetector.getSupportedFormats();
+    if (!formats.includes("ean_13")) return "";
+    const bitmap = await createImageBitmap(file);
+    const codes = await new BarcodeDetector({ formats: ["ean_13"] }).detect(bitmap);
+    return codes.map((c) => c.rawValue).find((v) => /^97[89]\d{10}$/.test(v)) || "";
+  } catch { return ""; }
 }
 
 function confirmDelete(uid) {

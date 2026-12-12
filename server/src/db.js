@@ -26,6 +26,13 @@ db.exec(`
     PRIMARY KEY (library_id, kind, uid)
   );
   CREATE INDEX IF NOT EXISTS records_seq ON records (library_id, seq);
+  CREATE TABLE IF NOT EXISTS usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, library_id TEXT NOT NULL, at INTEGER NOT NULL, feature TEXT NOT NULL,
+    model TEXT NOT NULL, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+    cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0, searches INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS usage_library ON usage (library_id, at);
+  CREATE TABLE IF NOT EXISTS research_cache (key TEXT PRIMARY KEY, record TEXT NOT NULL, at INTEGER NOT NULL);
 `);
 
 export const KINDS = ["room", "cluster", "bookcase", "shelf", "photo", "book"];
@@ -47,7 +54,7 @@ export function renameLibrary(libraryId, name) {
 
 /** Removes a library and everything in it: records, tokens, login codes and photos. */
 export function deleteLibrary(libraryId) {
-  for (const table of ["records", "tokens", "login_codes"]) db.prepare(`DELETE FROM ${table} WHERE library_id = ?`).run(libraryId);
+  for (const table of ["records", "tokens", "login_codes", "usage"]) db.prepare(`DELETE FROM ${table} WHERE library_id = ?`).run(libraryId);
   db.prepare("DELETE FROM libraries WHERE id = ?").run(libraryId);
   fs.rmSync(path.join(DATA_DIR, "photos", libraryId), { recursive: true, force: true });
 }
@@ -177,4 +184,33 @@ export function photoContentType(bytes) {
   if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
   if (bytes[0] === 0x52 && bytes[1] === 0x49) return "image/webp";
   return "application/octet-stream";
+}
+
+// MARK: Claude usage
+
+export function addUsage(r) {
+  db.prepare(`INSERT INTO usage (library_id, at, feature, model, input, output, cache_read, cache_write, searches)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(r.libraryId, r.at, r.feature, r.model, r.input, r.output, r.cacheRead, r.cacheWrite, r.searches);
+}
+
+export function usageRows(libraryId) {
+  return db.prepare(`SELECT at, feature, model, input, output, cache_read AS cacheRead, cache_write AS cacheWrite, searches
+                     FROM usage WHERE library_id = ? ORDER BY at`).all(libraryId);
+}
+
+// MARK: Shared research cache (across all libraries on this server)
+
+const RESEARCH_TTL = 180 * 24 * 3600 * 1000;
+
+export function researchCacheGet(key) {
+  const row = db.prepare("SELECT record, at FROM research_cache WHERE key = ?").get(String(key || ""));
+  if (!row || Date.now() - row.at > RESEARCH_TTL) return null;
+  try { return JSON.parse(row.record); } catch { return null; }
+}
+
+export function researchCachePut(key, record) {
+  if (!key || !record || typeof record !== "object") return;
+  db.prepare("INSERT INTO research_cache (key, record, at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET record = excluded.record, at = excluded.at")
+    .run(String(key).slice(0, 400), JSON.stringify(record).slice(0, 200000), Date.now());
 }

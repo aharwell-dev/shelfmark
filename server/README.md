@@ -42,6 +42,7 @@ Set these environment variables:
 | `DATA_DIR` | Where to store the database and photos (default `./data`; `/data` in the container). |
 | `PORT` | Port to listen on (default 8787). |
 | `CLAUDE_MODEL` | Claude model to use (default `claude-opus-5-5`). |
+| `FAST_MODEL` | Smaller model for simple jobs: Ask search and call-number class suggestions (default `claude-haiku-5-5`). |
 
 Back up the data volume like any other important files. It holds every library's catalog and photos.
 
@@ -68,3 +69,6 @@ Back up the data volume like any other important files. It holds every library's
 | POST | `/api/ask` | Natural-language catalog search: `{query}` |
 | POST | `/api/call-number-options` | Options for a locally assigned call number: `{book}` returns `{options, proposed}` |
 | GET | `/api/export?format=mrc\|marcxml\|mods` | The catalog as MARC 21 (ISO 2709), MARCXML or MODS |
+| GET | `/api/usage` | Claude tokens and approximate cost for this library: this month, last month and all time, by feature |
+| GET | `/api/research-cache?key=` | A catalog record researched earlier by any library on this server (`isbn:<isbn>` or `t:<title>\|<surname>`), or 404 |
+| POST | `/api/research-cache` | Shares a researched record: `{key, record}` |

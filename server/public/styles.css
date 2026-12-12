@@ -262,3 +262,9 @@ label.check input { accent-color: var(--signal); }
   .target .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hint { display: none; }
 }
+
+/* Claude usage card */
+table.usage { width: 100%; margin-top: 14px; font-size: 13px; border-collapse: collapse; }
+table.usage th { text-align: left; font-weight: 500; color: var(--muted, #888); padding: 4px 0; }
+table.usage td { padding: 5px 0; border-top: 1px solid rgba(127, 127, 127, 0.18); }
+table.usage .num { text-align: right; }

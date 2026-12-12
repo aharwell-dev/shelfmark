@@ -7,6 +7,13 @@ import { fileURLToPath } from "node:url";
 import * as store from "./db.js";
 import { lookup, findCandidates } from "./catalog.js";
 import { askCatalog, readCover, claudeAvailable, ClaudeUnavailable } from "./claude.js";
+import { rankForAsk } from "./ask.js";
+import { aggregate, setUsageRecorder, withLibrary } from "./usage.js";
+import { researchCache } from "./catalog.js";
+
+setUsageRecorder(store.addUsage);
+researchCache.get = store.researchCacheGet;
+researchCache.put = store.researchCachePut;
 import { callNumberOptions } from "./callnumber.js";
 import { buildRecord, toISO2709, toMARCXML, toMODS, callSortKey } from "./marc.js";
 
@@ -53,20 +60,24 @@ function auth(req) {
   return { ...who, token };
 }
 
-/** Numbered catalog lines for AI search, in a stable order so the prompt cache can be reused. */
-function catalogForAI(libraryId) {
+/**
+ * Numbered catalog lines for AI search, in a stable order. Large catalogs are ranked locally first and only the
+ * best `ASK_LIMIT` books are sent; `complete` says whether every book was included (then the prompt is cacheable).
+ */
+function catalogForAI(libraryId, query) {
   const s = store.snapshot(libraryId);
   const cases = Object.fromEntries(s.bookcase.map((c) => [c.uid, c]));
   const shelves = Object.fromEntries(s.shelf.map((x) => [x.uid, x]));
-  const books = s.book.slice().sort((a, b) => (a.dateAdded || 0) - (b.dateAdded || 0) || String(a.title).localeCompare(String(b.title)));
-  const lines = books.map((b, i) => {
-    const shelf = shelves[b.shelfUid], bc = shelf && cases[shelf.bookcaseUid];
-    const address = shelf && bc ? `${bc.code}-${shelf.number}-${String(b.position || 0).padStart(2, "0")} (${bc.name})` : "";
-    return [i + 1, [b.title, b.subtitle].filter(Boolean).join(" : "), b.authorsText, b.year, b.lcCallNumber,
-            (b.subjectsText || "").split("|").map((x) => x.trim()).filter(Boolean).join("; "),
-            [b.edition, b.publisher].filter(Boolean).join(", "), address, b.graphicNotes, b.notes].join(" | ");
-  });
-  return { text: lines.join("\n"), books };
+  const all = s.book.slice().sort((a, b) => (a.dateAdded || 0) - (b.dateAdded || 0) || String(a.title).localeCompare(String(b.title)))
+    .map((b) => {
+      const shelf = shelves[b.shelfUid], bc = shelf && cases[shelf.bookcaseUid];
+      return { ...b, _address: shelf && bc ? `${bc.code}-${shelf.number}-${String(b.position || 0).padStart(2, "0")} (${bc.name})` : "" };
+    });
+  const books = rankForAsk(query, all);
+  const lines = books.map((b, i) => [i + 1, [b.title, b.subtitle].filter(Boolean).join(" : "), b.authorsText, b.year, b.lcCallNumber,
+    (b.subjectsText || "").split("|").map((x) => x.trim()).filter(Boolean).join("; "),
+    [b.edition, b.publisher].filter(Boolean).join(", "), b._address, b.graphicNotes, b.notes].join(" | "));
+  return { text: lines.join("\n"), books, complete: books.length === all.length };
 }
 
 const routes = [
@@ -192,13 +203,33 @@ const routes = [
     return undefined;
   }],
 
+  // Claude token usage and approximate cost for this library.
+  ["GET", /^\/api\/usage$/, async (req) => { const a = auth(req); return aggregate(store.usageRows(a.libraryId)); }],
+
+  // Catalog research shared by every library on this server, so a book researched once is never researched again.
+  ["GET", /^\/api\/research-cache$/, async (req) => {
+    auth(req);
+    const key = new URL(req.url, "http://x").searchParams.get("key") || "";
+    const record = store.researchCacheGet(key);
+    if (!record) throw Object.assign(new Error("Not cached"), { status: 404 });
+    return { key, record };
+  }],
+
+  ["POST", /^\/api\/research-cache$/, async (req) => {
+    auth(req);
+    const { key, record } = await readJSON(req);
+    if (!key || !record || typeof record !== "object" || !record.title) throw Object.assign(new Error("A key and a record with a title are needed"), { status: 400 });
+    store.researchCachePut(key, record);
+    return { ok: true };
+  }],
+
   ["POST", /^\/api\/ask$/, async (req) => {
     const a = auth(req);
     const { query } = await readJSON(req);
     if (!query?.trim()) return { interpretation: "", results: [] };
-    const { text, books } = catalogForAI(a.libraryId);
+    const { text, books, complete } = catalogForAI(a.libraryId, query);
     if (!books.length) return { interpretation: "Your catalog is empty.", results: [] };
-    const r = await askCatalog(query.trim(), text);
+    const r = await askCatalog(query.trim(), text, { cache: complete });
     return { interpretation: r.interpretation,
              results: r.results.filter((h) => books[h.index - 1]).map((h) => ({ uid: books[h.index - 1].uid, reason: h.reason })) };
   }],
@@ -226,7 +257,10 @@ const server = http.createServer(async (req, res) => {
   const route = routes.find(([method, re]) => method === req.method && re.test(url.pathname));
   if (!route) return send(res, 404, { error: "Not found" });
   try {
-    const out = await route[2](req, url.pathname.match(route[1]), res);
+    // Usage of any Claude call made while handling the request is charged to the signed-in library.
+    const who = store.authenticate((req.headers.authorization || "").replace(/^Bearer /, ""));
+    const run = () => route[2](req, url.pathname.match(route[1]), res);
+    const out = who ? await withLibrary(who.libraryId, run) : await run();
     if (out !== undefined) send(res, 200, out);
   } catch (e) {
     const status = e instanceof ClaudeUnavailable ? 503 : e.status || 500;

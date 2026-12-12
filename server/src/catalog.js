@@ -390,7 +390,7 @@ export async function lookup(clues, { deep = true } = {}) {
 
   let identity = cands[0] ? { ...cands[0], sources: [...cands[0].sources] } : null, researched = null;
   if (!identity && deep) {
-    try { const r = await researchBook(clues, {}); if (r && verifies(r, clues)) identity = researched = r; }
+    try { const r = await cachedResearch(clues, {}); if (r && verifies(r, clues)) identity = researched = r; }
     catch (e) { console.warn("research failed:", e.message); }
   }
   if (!identity) return null;
@@ -431,10 +431,20 @@ export async function lookup(clues, { deep = true } = {}) {
     if (ed && verifies(ed, anchor)) fillGaps(record, ed);
   }
   if (!record.lcCallNumber) { const l = await locSearch(anchor); if (l) fillGaps(record, l); }
+  // HathiTrust (free) before any Claude research.
+  if (!hasAuthoritativeCall(record) || !record.subjects.length) {
+    const h = await hathiTrust({ isbns, lccns, oclc: record.oclcNumber }, anchor);
+    if (h) {
+      if (!hasAuthoritativeCall(record) && h.lcCallNumber) { record.lcCallNumber = h.lcCallNumber; record.callNumberSource = h.callNumberSource; }
+      if (!record.subjects.length) record.subjects = h.subjects;
+      fillGaps(record, h);
+      if (!record.sources.includes("HathiTrust")) record.sources.push("HathiTrust");
+    }
+  }
 
   if (deep && (!hasAuthoritativeCall(record) || !record.subjects.length)) {
     try {
-      const r = researched || await researchBook(anchor, record);
+      const r = researched || await cachedResearch(anchor, record);
       if (r && verifies(r, anchor)) {
         if (!hasAuthoritativeCall(record) && r.lcCallNumber) { record.lcCallNumber = r.lcCallNumber; record.callNumberSource = r.callNumberSource; }
         fillGaps(record, r);
@@ -498,6 +508,95 @@ export async function findCandidates(clues, { deep = true } = {}) {
     if (!seen.has(key)) seen.set(key, c);
   }
   return [...seen.values()].slice(0, 8).map(({ _score, ...c }) => normalizeRecord({ ...c, subjects: c.subjects || [], sources: c.sources || [] }));
+}
+
+// MARK: HathiTrust (free; MARC records from research libraries, often with LC's own 050)
+
+const marcXml = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@", removeNSPrefix: true, textNodeName: "#text",
+                                trimValues: true, parseTagValue: false, isArray: (name) => ["record", "datafield", "subfield", "controlfield"].includes(name) });
+
+/** Parses MARCXML (one or more records) into catalog records. */
+export function parseMARCXML(text) {
+  let doc; try { doc = marcXml.parse(text); } catch { return []; }
+  const recs = doc.collection?.record || doc.record || [];
+  return recs.map((rec) => {
+    const fields = rec.datafield || [];
+    const sub = (f, codes) => (f.subfield || []).filter((x) => codes.includes(x["@code"])).map((x) => String(x["#text"] ?? "").trim()).filter(Boolean);
+    const all = (tag) => fields.filter((f) => f["@tag"] === tag);
+    const one = (tag, codes) => { const f = all(tag)[0]; return f ? sub(f, codes).join(" ") : ""; };
+    const strip = (x) => x.replace(/\s*[/:;,.]\s*$/, "").trim();
+    const r = emptyRecord();
+    r.title = strip(one("245", ["a"])); r.subtitle = strip(one("245", ["b"]));
+    r.authorHeading = strip(one("100", ["a", "d"]) || one("110", ["a", "b"]));
+    if (r.authorHeading) r.authors = [nameDisplay(r.authorHeading.replace(/,\s*[\d-]+$/, ""))];
+    r.edition = strip(one("250", ["a"]));
+    const pub = all("264").find((f) => f["@ind2"] === "1") || all("260")[0];
+    if (pub) { r.place = strip(sub(pub, ["a"])[0] || ""); r.publisher = strip(sub(pub, ["b"])[0] || ""); r.year = (sub(pub, ["c"])[0] || "").match(/\d{4}/)?.[0] || ""; }
+    r.physicalDescription = strip(all("300")[0] ? sub(all("300")[0], ["a", "b", "c"]).join(" ") : "");
+    r.isbn = (one("020", ["a"]).match(/\d{13}|\d{9}[\dXx]/) || [""])[0];
+    r.lccn = one("010", ["a"]).replace(/\s/g, "");
+    r.oclcNumber = (all("035").flatMap((f) => sub(f, ["a"])).find((x) => /\(OCoLC\)/.test(x)) || "").replace(/\D/g, "");
+    const lc = all("050")[0], local = all("090")[0];
+    const call = lc || local;
+    if (call) {
+      r.lcCallNumber = normalizeCallNumber(sub(call, ["a", "b"]).join(" "));
+      r.callNumberSource = lc && lc["@ind2"] === "0" ? "Library of Congress" : "Other library catalog";
+    }
+    r.subjects = normalizeSubjects([...all("600"), ...all("610"), ...all("650"), ...all("651")]
+      .filter((f) => f["@ind2"] === "0")
+      .map((f) => (f.subfield || []).filter((x) => "abcdqtvxyz".includes(x["@code"]))
+        .reduce((acc, x) => "vxyz".includes(x["@code"]) ? `${acc} -- ${String(x["#text"]).trim()}` : `${acc}${acc ? " " : ""}${String(x["#text"]).trim()}`, "")));
+    r.genres = all("655").map((f) => strip(sub(f, ["a"]).join(" "))).filter(Boolean);
+    r.sources = ["HathiTrust"];
+    r.recordSource = "Other library";
+    return r;
+  });
+}
+
+/**
+ * HathiTrust's catalog API by ISBN, LCCN or OCLC number; returns the first record that matches the identified book.
+ * `fetchText` can be replaced in tests.
+ */
+export async function hathiTrust({ isbns = [], lccns = [], oclc = "" }, anchor, { fetchText = getText } = {}) {
+  const ids = [...isbns.slice(0, 2).map((i) => `isbn/${i}`), ...lccns.slice(0, 1).map((l) => `lccn/${l}`), ...(oclc ? [`oclc/${oclc}`] : [])];
+  for (const id of ids) {
+    const t = await fetchText(`https://catalog.hathitrust.org/api/volumes/full/${id}.json`);
+    let json; try { json = t ? JSON.parse(t) : null; } catch { json = null; }
+    for (const rec of Object.values(json?.records || {})) {
+      for (const r of parseMARCXML(rec["marc-xml"] || "")) {
+        if (verifies(r, anchor)) { r.catalogURL = rec.recordURL || ""; return r; }
+      }
+    }
+  }
+  return null;
+}
+
+// MARK: Research cache (shared by every library on the server)
+
+/** The server replaces these with its database; by default nothing is cached. */
+export const researchCache = { get: () => null, put: () => {} };
+
+/** `isbn:<digits>` when the ISBN is known, otherwise `t:<folded title>|<folded first-author surname>`. */
+export function researchKey(clues) {
+  const isbn = String(clues.isbn || "").replace(/[^\dXx]/g, "");
+  if (isbn) return `isbn:${isbn.toUpperCase()}`;
+  const norm = (x) => fold(x).replace(/[^a-z0-9]+/g, " ").trim();
+  const title = norm(clues.title);
+  return title ? `t:${title}|${norm(surnameOf(clues.authors?.[0] || ""))}` : "";
+}
+
+/** Claude research, reusing any earlier research of the same book on this server. */
+export async function cachedResearch(clues, partial = {}, research = researchBook) {
+  const key = researchKey(clues);
+  const hit = key && researchCache.get(key);
+  if (hit) return hit;
+  const r = await research(clues, partial);
+  if (r && key) {
+    researchCache.put(key, r);
+    const byIsbn = r.isbn && researchKey({ isbn: r.isbn });
+    if (byIsbn && byIsbn !== key) researchCache.put(byIsbn, r);
+  }
+  return r;
 }
 
 // MARK: Subject precedent (for locally assigned call numbers)

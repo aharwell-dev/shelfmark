@@ -14,6 +14,7 @@ const mods = (r) => `<mods xmlns="http://www.loc.gov/mods/v3" version="3.7">
 const sru = (records) => `<?xml version="1.0"?><zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/"><zs:records>
   ${records.map((r) => `<zs:record><zs:recordData>${mods(r)}</zs:recordData></zs:record>`).join("")}</zs:records></zs:searchRetrieveResponse>`;
 
+const noAuth = async () => null;
 const pianoName = '<name type="personal"><namePart>Piano, Renzo</namePart></name>';
 const exhib = `${pianoName}<genre>Exhibitions</genre>`;
 
@@ -80,7 +81,7 @@ test("precedent tally: winning class key, exhibition form cutter, workmark, basi
     { uid: "local", title: "Mine", lcCallNumber: "NA9999.Z9 1990", callNumberLocal: true, subjectsText: "Piano, Renzo" },
     { uid: "me", lcCallNumber: "NA1123.P47 A4 1992" },
   ];
-  const { options, proposed } = await callNumberOptions(book, library, { precedent, suggest });
+  const { options, proposed } = await callNumberOptions(book, library, { precedent, suggest, authority: noAuth });
   assert.equal(proposed, 1, "Piano shares 'renzo'/'piano' with the title");
   const piano = options[1];
   assert.equal(piano.classKey, "NA1123.P47");
@@ -104,7 +105,7 @@ test("only local precedent; offline search and no suggestion leave no number", a
   const library = [{ uid: "a", lcCallNumber: "NA2500 .H3 1980", subjectsText: "Architecture -- Philosophy" }];
   const b = { uid: "me", title: "Thoughts", year: "2001", authorHeading: "Smith, John", subjectsText: "Architecture -- Philosophy|Aesthetics" };
   const failing = async () => { throw new Error("offline"); };
-  const { options } = await callNumberOptions(b, library, { precedent: failing, suggest: failing });
+  const { options } = await callNumberOptions(b, library, { precedent: failing, suggest: failing, authority: failing });
   assert.equal(options[0].basis, "Based on 1 book in your library with Architecture");
   assert.equal(options[0].source, "local");
   assert.equal(options[0].number, "NA2500.S65 2001");
@@ -130,9 +131,9 @@ test("subject cutter kept when shared; topical class number alone when cutters a
       .map((call) => ({ title: "t", call, subjects: ["<topic>Architecture, Modern</topic>"] })),
   };
   const precedent = async (h) => subjectPrecedent(h, { fetchText: async () => sru(lcFor[h]) });
-  const { options } = await callNumberOptions(b, [], { precedent, suggest: async () => [] });
+  const { options } = await callNumberOptions(b, [], { precedent, suggest: async () => [], authority: noAuth });
   assert.deepEqual([options[0].classKey, options[0].number, options[0].count], ["NA1123.P47", "NA1123.P47 A4 1992", 3]);
   assert.deepEqual([options[1].classKey, options[1].number, options[1].count, options[1].total], ["NA680", "NA680.R46 1992", 4, 5]);
-  const withMain = await callNumberOptions({ ...b, authorHeading: "Buchanan, Peter" }, [], { precedent, suggest: async () => [] });
+  const withMain = await callNumberOptions({ ...b, authorHeading: "Buchanan, Peter" }, [], { precedent, suggest: async () => [], authority: noAuth });
   assert.equal(withMain.options[1].number, "NA680.B83 1992");
 });
