@@ -2,7 +2,8 @@ import Foundation
 
 /// Minimal non-streaming client for the Claude Messages API (raw HTTPS; there is no official Swift SDK).
 struct ClaudeClient {
-    var apiKey: String = AppSettings.apiKey
+    /// Read at each request, so a key changed in Settings takes effect right away.
+    var apiKey: String { AppSettings.apiKey }
     private let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
 
     /// Sends a request body and returns the decoded response. Retries rate limits and server errors.

@@ -53,7 +53,8 @@ enum ClaudeError: LocalizedError {
 
 /// Calls the Claude Messages API over HTTPS (there is no official Swift SDK, so this uses raw HTTP).
 struct ClaudeVisionService {
-    var apiKey: String = AppSettings.apiKey
+    /// Read at each request, so a key changed in Settings takes effect right away.
+    var apiKey: String { AppSettings.apiKey }
     var model: String = AppSettings.model
     var effort: String = AppSettings.effort
 

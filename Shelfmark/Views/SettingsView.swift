@@ -11,6 +11,9 @@ struct SettingsView: View {
     @Query private var books: [Book]
 
     @State private var apiKey = AppSettings.apiKey
+    @State private var draftKey = ""
+    @State private var keyCheck: String?
+    @State private var checkingKey = false
     @State private var model = AppSettings.model
     @State private var fastModel = AppSettings.fastModel
     @State private var effort = AppSettings.effort == "low" ? "medium" : AppSettings.effort
@@ -59,10 +62,53 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    SecureField("sk-ant-…", text: $apiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: apiKey) { _, v in AppSettings.apiKey = v }
+                    if apiKey.isEmpty {
+                        SecureField("Paste your key (sk-ant-…), then Return", text: $draftKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit {
+                                let key = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !key.isEmpty else { return }
+                                AppSettings.apiKey = key
+                                apiKey = AppSettings.apiKey
+                                draftKey = ""
+                                Task { await testKey() }
+                            }
+                    } else {
+                        LabeledContent("API key") {
+                            Text("sk-ant-…\(String(apiKey.suffix(4)))").font(Theme.mono(14))
+                        }
+                    }
+                    PasteButton(payloadType: String.self) { strings in
+                        guard let pasted = strings.first?.trimmingCharacters(in: .whitespacesAndNewlines), !pasted.isEmpty else { return }
+                        Task { @MainActor in
+                            AppSettings.apiKey = pasted
+                            apiKey = AppSettings.apiKey
+                            await testKey()
+                        }
+                    }
+                    .labelStyle(.titleAndIcon)
+                    if !apiKey.isEmpty {
+                        Button {
+                            Task { await testKey() }
+                        } label: {
+                            HStack {
+                                Text("Test key")
+                                Spacer()
+                                if checkingKey { ProgressView() }
+                            }
+                        }
+                        .disabled(checkingKey)
+                        Button("Remove key", role: .destructive) {
+                            AppSettings.apiKey = ""
+                            apiKey = ""
+                            keyCheck = nil
+                        }
+                    }
+                    if let keyCheck {
+                        Text(keyCheck).font(.footnote).foregroundStyle(Theme.inkMuted)
+                    }
                     TextField("Model", text: $model)
                         .font(Theme.mono(14))
                         .textInputAutocapitalization(.never)
@@ -88,7 +134,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Spine recognition (Claude)")
                 } footer: {
-                    Text("Shelf photos are sent to the Claude API to identify spines. Each part of a shelf is read quickly first; only spines Claude is unsure of are read again, closer, at the effort chosen here. Bookcase descriptions, class numbers and Ask use the simple-task model. Your key is stored in the iOS Keychain on this device only.")
+                    Text("Shelf photos are sent to the Claude API to identify spines. Each part of a shelf is read quickly first; only spines Claude is unsure of are read again, closer, at the effort chosen here. Bookcase descriptions, class numbers and Ask use the simple-task model. Your key is stored in the iOS Keychain on this device only. To change it, copy the new key and tap Paste; the app saves it and checks it with Claude, which costs nothing.")
                 }
 
                 Section {
@@ -313,6 +359,28 @@ struct SettingsView: View {
             message = "Imported \(archive.bookCount) books."
         } catch {
             message = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Asks the API for its model list, which costs nothing, to see whether the key is accepted.
+    @MainActor
+    private func testKey() async {
+        checkingKey = true
+        defer { checkingKey = false }
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!)
+        request.setValue(AppSettings.apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+        request.timeoutInterval = 20
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 200: keyCheck = "Key works."
+            case 401: keyCheck = "Claude didn't accept this key. Check in the Claude Console that it is active, then paste it again."
+            case 403: keyCheck = "This key isn't allowed to use the API. Check its workspace and permissions in the Claude Console."
+            case let code: keyCheck = "Couldn't confirm the key (error \(code)). Try again in a moment."
+            }
+        } catch {
+            keyCheck = "Couldn't reach Claude: \(error.localizedDescription)"
         }
     }
 }
