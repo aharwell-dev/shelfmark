@@ -357,7 +357,11 @@ function applyRecord(b, r, { keepLocal = false } = {}) {
    ============================================================ */
 const $ = (s, root = document) => root.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const badge = (a, lg) => `<span class="badge${lg ? " lg" : ""}">${String(a).split("-").map((p) => `<span>${esc(p)}</span>`).join("")}</span>`;
+// The bookcase's own code (room, cluster, case) is everything before shelf and book.
+const badge = (a, lg) => {
+  const parts = String(a).split("-"), n = Math.max(parts.length - 2, 1);
+  return `<span class="badge${lg ? " lg" : ""}">${parts.map((p, i) => `<span class="${i < n ? "loc" : ""}${i < n - 1 ? " join" : ""}">${esc(p)}</span>`).join("")}</span>`;
+};
 const lum = (hex) => { const v = parseInt(String(hex || "#888888").replace("#", ""), 16); return isNaN(v) ? .5 : (0.299 * (v >> 16 & 255) + 0.587 * (v >> 8 & 255) + 0.114 * (v & 255)) / 255; };
 const validHex = (h) => /^#?[0-9a-fA-F]{6}$/.test(h || "");
 function inkFor(b) {

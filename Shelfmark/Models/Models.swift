@@ -4,7 +4,8 @@ import CoreGraphics
 
 // MARK: - Bookcase
 
-/// A physical bookcase. Each bookcase has a short code ("A", "B", ...) that
+/// A physical bookcase. Its code ("LIV-A-2": room, cluster letter, case number) is set by
+/// `LibraryLayout.recode` from where it stands, and
 /// forms the first part of every book's shelf address.
 @Model
 final class Bookcase {
@@ -290,7 +291,7 @@ final class Book {
 
     var box: CGRect { CGRect(x: boxX0, y: boxY0, width: boxX1 - boxX0, height: boxY1 - boxY0) }
 
-    /// The shelf address, e.g. "B-3-07": bookcase B, third shelf from the top, seventh book from the left.
+    /// The shelf address, e.g. "LIV-A-2-3-07": bookcase LIV-A-2, third shelf from the top, seventh book from the left.
     var address: String {
         guard let shelf else { return "Unshelved" }
         return "\(shelf.bookcase?.code ?? "?")-\(shelf.number)-\(String(format: "%02d", position))"

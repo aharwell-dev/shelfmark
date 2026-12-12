@@ -306,6 +306,7 @@ final class SyncManager {
             if !remote.isEmpty {
                 applyingRemote = true
                 let appliedKeys = apply(remote, context: context)
+                LibraryLayout.recode(context)
                 try? context.save()
                 applyingRemote = false
                 // Fingerprint the applied records as they now stand locally.

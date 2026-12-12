@@ -213,7 +213,7 @@ struct ScanView: View {
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(bc.code).font(Theme.display(28))
+                            Text(bc.code).font(Theme.display(20)).lineLimit(1).minimumScaleFactor(0.6)
                             Text(bc.name).font(.caption).lineLimit(1)
                         }
                         .frame(width: 96, alignment: .leading)

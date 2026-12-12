@@ -158,7 +158,7 @@ struct RoomsView: View {
 
     private func bookcaseRow(_ bc: Bookcase) -> some View {
         HStack(spacing: 12) {
-            Text(bc.code).font(Theme.display(22)).foregroundStyle(Theme.signal).frame(width: 44, alignment: .leading)
+            Text(bc.code).font(Theme.mono(15, weight: .black)).foregroundStyle(Theme.signal).lineLimit(1).minimumScaleFactor(0.7).frame(width: 78, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(bc.name)
                 Text("\(bc.shelfCount) shelves · \(bc.bookCount) books").font(.caption).foregroundStyle(Theme.inkMuted)
@@ -182,7 +182,7 @@ struct RoomsView: View {
 
     // MARK: Actions
 
-    private func save() { try? context.save() }
+    private func save() { LibraryLayout.recode(context); try? context.save() }
 
     private var renameTitle: String {
         switch renaming {
@@ -265,7 +265,7 @@ struct MoveBookcaseSheet: View {
                     Section(room.name) {
                         ForEach(room.orderedClusters) { c in
                             Button {
-                                LibraryLayout.assign(bookcase, to: c); try? context.save(); dismiss()
+                                LibraryLayout.assign(bookcase, to: c); LibraryLayout.recode(context); try? context.save(); dismiss()
                             } label: {
                                 HStack {
                                     Text(c.displayName)
@@ -278,7 +278,7 @@ struct MoveBookcaseSheet: View {
                         }
                         Button {
                             let c = LibraryLayout.addCluster(to: room, context: context)
-                            LibraryLayout.assign(bookcase, to: c); try? context.save(); dismiss()
+                            LibraryLayout.assign(bookcase, to: c); LibraryLayout.recode(context); try? context.save(); dismiss()
                         } label: {
                             Label("New cluster in \(room.name)", systemImage: "plus")
                         }

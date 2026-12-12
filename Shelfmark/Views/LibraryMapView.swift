@@ -300,6 +300,7 @@ struct LibraryMapView: View {
                                     .font(Theme.mono(10, weight: .bold))
                                     .foregroundStyle(Theme.inkMuted)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.5)
                                     .frame(width: caseWidth)
                                 CaseSketchView(sketch: sketch(for: bookcase), width: caseWidth, style: .thumbnail)
                             }
@@ -340,7 +341,7 @@ struct LibraryMapView: View {
                 ForEach(cases) { bookcase in
                     Button { focus(bookcase: bookcase) } label: {
                         VStack(spacing: 3) {
-                            Text(bookcase.code).font(Theme.mono(10, weight: .bold)).foregroundStyle(Theme.inkMuted)
+                            Text(bookcase.code).font(Theme.mono(10, weight: .bold)).foregroundStyle(Theme.inkMuted).lineLimit(1).minimumScaleFactor(0.6)
                             CaseSketchView(sketch: sketch(for: bookcase), width: 54, style: .thumbnail)
                         }
                         .padding(10)
@@ -442,7 +443,7 @@ private struct ClusterFocusPanel: View {
                         Button { open(bookcase) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text(bookcase.code).font(Theme.display(28)).foregroundStyle(Theme.ink)
+                                    Text(bookcase.code).font(Theme.display(22)).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
                                     Text(bookcase.name)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Theme.inkMuted)
@@ -514,7 +515,7 @@ private struct CaseFocusPanel: View {
                 .font(Theme.mono(11, weight: .bold))
                 .foregroundStyle(Theme.inkMuted)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(bookcase.code).font(Theme.display(44)).foregroundStyle(Theme.signal)
+                Text(bookcase.code).font(Theme.display(34)).foregroundStyle(Theme.signal).lineLimit(1).minimumScaleFactor(0.6)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bookcase.name).font(.headline).foregroundStyle(Theme.ink).lineLimit(2)
                     Text("\(countPhrase(bookcase.shelves.count, "shelf", "shelves")) · \(countPhrase(bookcase.bookCount, "book"))")

@@ -40,7 +40,86 @@ enum LibraryLayout {
             let target = byName[bc.room.lowercased()] ?? fallback
             if let target { assign(bc, to: target); changed = true }
         }
+        if recode(context) { changed = true }
         if changed { try? context.save() }
+    }
+
+    // MARK: Location codes
+
+    /// Three capital letters from a room's name: "Living room" → "LIV". Accents are dropped and only
+    /// letters and digits count, so "Den" stays "DEN" and an unnamed room is "RM".
+    static func roomCode(_ name: String) -> String {
+        let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).uppercased()
+        let kept = folded.unicodeScalars.filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+        let code = String(String(kept).prefix(3))
+        return code.isEmpty ? "RM" : code
+    }
+
+    /// The cluster's letter within its room: A, B, … Z. A room with more than 26 clusters gives
+    /// every cluster two letters (AA, AB, … AZ, BA, …), so the codes stay the same length.
+    static func clusterLetter(_ index: Int, of count: Int) -> String {
+        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if count <= 26 { return String(letters[min(index, 25)]) }
+        return String(letters[min(index / 26, 25)]) + String(letters[index % 26])
+    }
+
+    /// The bookcase's number within its cluster: 1 … 9. A cluster with more than nine bookcases
+    /// gives every case two digits (01, 02, … 10, 11, …).
+    static func caseNumber(_ index: Int, of count: Int) -> String {
+        count <= 9 ? "\(index + 1)" : String(format: "%02d", index + 1)
+    }
+
+    /// Room codes for every room, in walking order. When two rooms share their first three letters
+    /// ("Bedroom", "Bedroom 2"), the later one takes a number: BED, BED2.
+    static func roomCodes(_ rooms: [Room]) -> [PersistentIdentifier: String] {
+        var seen: [String: Int] = [:]
+        var out: [PersistentIdentifier: String] = [:]
+        for r in rooms.sorted(by: { $0.sortOrder < $1.sortOrder }) {
+            let base = roomCode(r.name)
+            let n = (seen[base] ?? 0) + 1
+            seen[base] = n
+            out[r.persistentModelID] = n == 1 ? base : "\(base)\(n)"
+        }
+        return out
+    }
+
+    /// The code a bookcase takes at a given place: room, cluster letter, case number ("LIV-A-1").
+    static func code(room: String, clusterIndex: Int, clusterCount: Int, caseIndex: Int, caseCount: Int) -> String {
+        "\(room)-\(clusterLetter(clusterIndex, of: clusterCount))-\(caseNumber(caseIndex, of: caseCount))"
+    }
+
+    /// The code the next bookcase added to `cluster` will take.
+    static func nextCode(in cluster: Cluster, context: ModelContext) -> String {
+        let rooms = ((try? context.fetch(FetchDescriptor<Room>())) ?? []).filter { !$0.isDeleted }
+        guard let room = cluster.room else { return "?" }
+        let roomCode = roomCodes(rooms)[room.persistentModelID] ?? roomCode(room.name)
+        let clusters = room.orderedClusters.filter { !$0.isDeleted }
+        let k = clusters.firstIndex { $0 === cluster } ?? 0
+        let n = cluster.bookcases.filter { !$0.isDeleted }.count
+        return code(room: roomCode, clusterIndex: k, clusterCount: clusters.count, caseIndex: n, caseCount: n + 1)
+    }
+
+    /// Gives every bookcase the code of where it stands: its room, its cluster's letter in the room,
+    /// and its number in the cluster. Call after anything that adds, removes, renames or reorders
+    /// rooms, clusters or bookcases. Returns whether any code changed (the caller saves).
+    @discardableResult
+    static func recode(_ context: ModelContext) -> Bool {
+        // A room or cluster deleted but not yet saved can still turn up; it takes no letter or number.
+        let rooms = ((try? context.fetch(FetchDescriptor<Room>())) ?? []).filter { !$0.isDeleted }
+        let codes = roomCodes(rooms)
+        var changed = false
+        for room in rooms {
+            let rc = codes[room.persistentModelID] ?? roomCode(room.name)
+            let clusters = room.orderedClusters.filter { !$0.isDeleted }
+            for (k, cluster) in clusters.enumerated() {
+                let cases = cluster.orderedBookcases.filter { !$0.isDeleted }
+                for (i, bc) in cases.enumerated() {
+                    let c = code(room: rc, clusterIndex: k, clusterCount: clusters.count, caseIndex: i, caseCount: cases.count)
+                    if bc.code != c { bc.code = c; changed = true }
+                }
+            }
+        }
+        return changed
     }
 
     @discardableResult

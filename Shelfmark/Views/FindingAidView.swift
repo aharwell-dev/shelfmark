@@ -324,7 +324,8 @@ struct BookcaseElevation: View {
     private var headerLabel: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(bookcase.code)
-                .font(Theme.display(34 * min(zoom, 1.4)))
+                .font(Theme.display(26 * min(zoom, 1.4)))
+                .lineLimit(1)
                 .foregroundStyle(containsTarget ? Theme.signal : Theme.ink)
             VStack(alignment: .leading, spacing: 0) {
                 Text(bookcase.name).font(.subheadline.weight(.bold)).lineLimit(1)

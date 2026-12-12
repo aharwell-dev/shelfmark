@@ -38,15 +38,20 @@ struct AddressBadge: View {
 
     var body: some View {
         let parts = address.split(separator: "-").map(String.init)
+        // The bookcase's own code (room, cluster, case) is everything before shelf and book.
+        let caseParts = max(parts.count - 2, 1)
         HStack(spacing: 0) {
             ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
                 Text(p)
                     .font(Theme.mono(large ? 22 : 13, weight: .bold))
-                    .padding(.horizontal, large ? 12 : 7)
+                    .padding(.horizontal, large ? 9 : 5)
                     .padding(.vertical, large ? 8 : 4)
-                    .background(i == 0 ? Theme.signal : Theme.panelRaised)
-                    .foregroundStyle(i == 0 ? Color.black : Theme.ink)
-                if i < parts.count - 1 { Rectangle().fill(Theme.ground).frame(width: 2) }
+                    .background(i < caseParts ? Theme.signal : Theme.panelRaised)
+                    .foregroundStyle(i < caseParts ? Color.black : Theme.ink)
+                if i < parts.count - 1 {
+                    // A hairline inside the bookcase code, a full gap before shelf and book.
+                    Rectangle().fill(i < caseParts - 1 ? Color.black.opacity(0.25) : Theme.ground).frame(width: i < caseParts - 1 ? 1 : 2)
+                }
             }
         }
         .fixedSize()

@@ -194,7 +194,7 @@ struct SettingsView: View {
                 Section("About") {
                     LabeledContent("Books", value: "\(books.count)")
                     LabeledContent("Address format", value: "Case–Shelf–Position")
-                    Text("Addresses read bookcase, shelf counted from the top, then position counted from the left. B-3-07 is the seventh book on the third shelf of bookcase B.")
+                    Text("Addresses read room, cluster, bookcase, shelf counted from the top, then position counted from the left. LIV-A-2-3-07 is the seventh book on the third shelf of the second bookcase in cluster A of the living room.")
                         .font(.caption).foregroundStyle(Theme.inkMuted)
                 }
             }
@@ -329,7 +329,6 @@ struct BookcaseEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Query(sort: \Room.sortOrder) private var rooms: [Room]
     @State private var name = ""
-    @State private var code = ""
     @State private var roomID: PersistentIdentifier?
     @State private var clusterID: PersistentIdentifier?
     @State private var shelves = 5
@@ -368,12 +367,12 @@ struct BookcaseEditor: View {
                 }
                 Section {
                     TextField("Name (e.g. Left of the fireplace)", text: $name)
-                    TextField("Code", text: $code)
-                        .textInputAutocapitalization(.characters)
-                        .font(Theme.mono(17, weight: .bold))
+                    LabeledContent("Code") {
+                        Text(code).font(Theme.mono(17, weight: .bold)).foregroundStyle(Theme.signal)
+                    }
                     Stepper("Shelves: \(shelves)", value: $shelves, in: 1...14)
                 } footer: {
-                    Text("The code is the first part of every address on this bookcase. Keep it short: A, B, C… or LR1, ST2.")
+                    Text("The code is set by where the bookcase stands: the room's first three letters, the cluster's letter in the room, and the bookcase's number in the cluster. It begins every address on this bookcase.")
                 }
                 if let bc = bookcase {
                     Section {
@@ -398,7 +397,7 @@ struct BookcaseEditor: View {
                 }
                 Section("Preview") {
                     HStack {
-                        AddressBadge(address: "\(code.isEmpty ? "A" : code)-1-01", large: true)
+                        AddressBadge(address: "\(code)-1-01", large: true)
                         Spacer()
                         Text("first book, top shelf").font(.caption).foregroundStyle(Theme.inkMuted)
                     }
@@ -407,7 +406,7 @@ struct BookcaseEditor: View {
             .navigationTitle(bookcase == nil ? "New bookcase" : "Edit bookcase")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(code.isEmpty || clusterID == nil) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(clusterID == nil) }
             }
             .confirmationDialog("Clear this shelf?", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }),
                                 titleVisibility: .visible, presenting: clearing) { shelf in
@@ -430,11 +429,8 @@ struct BookcaseEditor: View {
             .onAppear {
                 LibraryLayout.ensureDefault(context)
                 if let bc = bookcase {
-                    name = bc.name; code = bc.code; shelves = bc.shelfCount
+                    name = bc.name; shelves = bc.shelfCount
                     clusterID = bc.cluster?.persistentModelID
-                } else {
-                    code = String(Character(UnicodeScalar(UInt8(65 + min(nextOrder, 25)))))
-                    name = "Bookcase \(code)"
                 }
                 if clusterID == nil { clusterID = (preset ?? rooms.first?.orderedClusters.first)?.persistentModelID }
                 let cluster = clusterID.flatMap { context.model(for: $0) as? Cluster }
@@ -444,6 +440,15 @@ struct BookcaseEditor: View {
     }
 
     private var selectedRoom: Room? { rooms.first { $0.persistentModelID == roomID } }
+    private var selectedCluster: Cluster? { clusterID.flatMap { context.model(for: $0) as? Cluster } }
+
+    /// The code from where the bookcase will stand. A bookcase kept in its cluster keeps its code;
+    /// one added or moved takes the next number in the chosen cluster.
+    private var code: String {
+        guard let cluster = selectedCluster else { return bookcase?.code ?? "—" }
+        if let bc = bookcase, bc.cluster === cluster { return bc.code }
+        return LibraryLayout.nextCode(in: cluster, context: context)
+    }
 
     private func shelfSummary(_ shelf: Shelf) -> String {
         if shelf.holdsNonBooks { return shelf.contentsNote }
@@ -459,17 +464,18 @@ struct BookcaseEditor: View {
     }
 
     private func save() {
-        let cleanCode = code.trimmingCharacters(in: .whitespaces).uppercased().replacingOccurrences(of: "-", with: "")
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
         let bc: Bookcase
         if let existing = bookcase {
             bc = existing
-            bc.name = name; bc.code = cleanCode; bc.shelfCount = shelves
+            bc.shelfCount = shelves
         } else {
-            bc = Bookcase(name: name.isEmpty ? "Bookcase \(cleanCode)" : name, code: cleanCode,
-                          sortOrder: nextOrder, shelfCount: shelves)
+            bc = Bookcase(name: "", code: code, sortOrder: nextOrder, shelfCount: shelves)
             context.insert(bc)
         }
-        if let id = clusterID, let cluster = context.model(for: id) as? Cluster { LibraryLayout.assign(bc, to: cluster) }
+        if let cluster = selectedCluster { LibraryLayout.assign(bc, to: cluster) }
+        LibraryLayout.recode(context)
+        bc.name = trimmed.isEmpty ? "Bookcase \(bc.code)" : trimmed
         bc.syncShelves(in: context)
         try? context.save()
         onSave(bc)

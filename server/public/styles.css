@@ -88,10 +88,12 @@ label.f { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 5
 
 /* Address badge */
 .badge { display: inline-flex; border-radius: 6px; overflow: hidden; flex: none; }
-.badge span { font: 700 13px var(--mono); padding: 4px 7px; background: var(--raised); }
+.badge span { font: 700 13px var(--mono); padding: 4px 6px; background: var(--raised); }
 .badge span + span { margin-left: 2px; }
-.badge span:first-child { background: var(--signal); color: #000; }
-.badge.lg span { font-size: 21px; padding: 7px 12px; }
+.badge span.loc { background: var(--signal); color: #000; }
+.badge span.join { border-right: 1px solid rgba(0,0,0,.25); }
+.badge span.join + span { margin-left: 0; }
+.badge.lg span { font-size: 21px; padding: 7px 10px; }
 
 /* Spines */
 .sw { position: relative; flex: none; border-radius: 2px; overflow: hidden; box-shadow: 1px 0 1px rgba(0,0,0,.45); }
@@ -180,7 +182,7 @@ label.check input { accent-color: var(--signal); }
 .case { flex: none; transition: opacity .4s, filter .4s; }
 .case.dim { opacity: .35; filter: saturate(.2); }
 .case h3 { display: flex; align-items: baseline; gap: 8px; margin-bottom: 48px; cursor: pointer; }
-.case h3 .code { font: 900 36px/1 var(--display); }
+.case h3 .code { font: 900 26px/1 var(--display); white-space: nowrap; }
 .case.hot h3 .code { color: var(--signal); }
 .case h3 small { font-size: 14px; font-weight: 700; display: block; }
 .case h3 em { font-style: normal; font-size: 12px; color: var(--muted); }
