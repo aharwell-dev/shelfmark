@@ -306,7 +306,6 @@ final class SyncManager {
             if !remote.isEmpty {
                 applyingRemote = true
                 let appliedKeys = apply(remote, context: context)
-                LibraryLayout.recode(context)
                 try? context.save()
                 applyingRemote = false
                 // Fingerprint the applied records as they now stand locally.
@@ -314,6 +313,9 @@ final class SyncManager {
                 for key in appliedKeys {
                     if let e = after[key] { state.hashes[key] = e.hash } else { state.hashes.removeValue(forKey: key) }
                 }
+                // Bookcase codes follow where cases stand. Recoding after the fingerprints makes any
+                // changed code a local edit, sent back on the next sync.
+                if LibraryLayout.recode(context) { try? context.save() }
             }
             cursor = (res["cursor"] as? NSNumber)?.intValue ?? cursor
             saveState()
