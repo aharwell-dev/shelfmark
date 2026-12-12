@@ -38,6 +38,10 @@ enum ClaudeError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingKey: return "Add your Claude API key in Settings before scanning."
+        case .http(401, _):
+            return "Claude didn't accept the API key. In Settings, paste the key again; if it still fails, check in the Claude Console that the key is active and hasn't been deleted."
+        case .http(403, let body):
+            return "This API key isn't allowed to make that request: \(body.prefix(200))"
         case .http(let code, let body): return "Claude API error \(code): \(body.prefix(300))"
         case .refused(let why): return "The request was declined: \(why)"
         case .truncated: return "The response was cut off. Try a photo of fewer books."
