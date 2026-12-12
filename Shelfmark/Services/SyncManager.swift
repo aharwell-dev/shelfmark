@@ -502,7 +502,8 @@ final class SyncManager {
                 }()
                 x.number = int(d, "number")
                 x.contentsNote = str(d, "contentsNote")
-                x.objectsJSON = str(d, "objects")
+                // Only when sent: a record from an older version leaves the objects alone.
+                if d["objects"] != nil { x.objectsJSON = str(d, "objects") }
                 if let t = (d["lastScanned"] as? NSNumber)?.doubleValue { x.lastScanned = Date(timeIntervalSince1970: t / 1000) }
                 x.bookcase = cases[str(d, "bookcaseUid")] ?? x.bookcase
 

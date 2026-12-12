@@ -60,16 +60,17 @@ final class ShelfCameraEngine: NSObject, @unchecked Sendable {
             session.addOutput(movieOutput)
             movieOutput.maxRecordedDuration = CMTime(seconds: 120, preferredTimescale: 600)
         }
-        // About 12 megapixels: plenty to read spines, without the size of a 48 MP frame.
-        let dims = device.activeFormat.supportedMaxPhotoDimensions
-        if let best = dims.filter({ $0.width <= 4032 }).max(by: { $0.width < $1.width }) ?? dims.first {
-            photoOutput.maxPhotoDimensions = best
-        }
         photoOutput.maxPhotoQualityPrioritization = .balanced
         session.commitConfiguration()
+        // About 12 megapixels: plenty to read spines, without the size of a 48 MP frame. Read after
+        // the commit, so the .photo preset's format is the active one.
+        applyPhotoSize(device)
 
         // Open at the ordinary 1× lens rather than the ultra-wide a multi-lens camera starts on.
-        let base = device.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat(truncating: $0) } ?? 1
+        // Only when the virtual camera starts on the ultra-wide; a wide + telephoto dual camera
+        // already starts at 1× and its first switch-over is to the telephoto.
+        let startsUltraWide = device.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+        let base = startsUltraWide ? (device.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat(truncating: $0) } ?? 1) : 1
         if (try? device.lockForConfiguration()) != nil {
             device.videoZoomFactor = min(max(base, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
@@ -83,6 +84,14 @@ final class ShelfCameraEngine: NSObject, @unchecked Sendable {
     }
 
     /// Photo mode uses the full-resolution photo format; video mode the ordinary video format.
+    /// About 12 megapixels from what the active format offers. Called on `queue`.
+    private func applyPhotoSize(_ device: AVCaptureDevice) {
+        let dims = device.activeFormat.supportedMaxPhotoDimensions
+        if let best = dims.filter({ $0.width <= 4032 }).max(by: { $0.width < $1.width }) ?? dims.first {
+            photoOutput.maxPhotoDimensions = best
+        }
+    }
+
     func setVideoMode(_ on: Bool) {
         queue.async {
             guard self.configured else { return }
@@ -91,6 +100,8 @@ final class ShelfCameraEngine: NSObject, @unchecked Sendable {
             self.session.beginConfiguration()
             self.session.sessionPreset = preset
             self.session.commitConfiguration()
+            // The preset changes the active format; size photos again for it.
+            if !on, let device = self.device { self.applyPhotoSize(device) }
         }
     }
 
@@ -124,14 +135,18 @@ final class ShelfCameraEngine: NSObject, @unchecked Sendable {
 
     var isRecording: Bool { movieOutput.isRecording }
 
-    @MainActor func startRecording() {
+    @MainActor func startRecording(_ started: @escaping @MainActor (Bool) -> Void) {
         let angle = captureAngle
         queue.async {
             guard self.session.isRunning, !self.movieOutput.isRecording,
-                  self.movieOutput.connection(with: .video) != nil else { return }
+                  self.movieOutput.connection(with: .video) != nil else {
+                Task { @MainActor in started(false) }
+                return
+            }
             if let c = self.movieOutput.connection(with: .video), c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
             self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            Task { @MainActor in started(true) }
         }
     }
 
@@ -218,6 +233,7 @@ struct ShelfCameraScreen: View {
     @State private var zoom: CGFloat = 1
     @State private var pinchStart: CGFloat = 1
     @State private var timer: Timer?
+    @State private var done = false
 
     var body: some View {
         ZStack {
@@ -260,7 +276,7 @@ struct ShelfCameraScreen: View {
                             modeButton("VIDEO", on: videoMode) { setVideo(true) }
                         }
                     }
-                    Button(action: shutter) {
+                    Button(action: { shutter() }) {
                         ZStack {
                             Circle().strokeBorder(.white, lineWidth: 4).frame(width: 76, height: 76)
                             if videoMode {
@@ -287,9 +303,11 @@ struct ShelfCameraScreen: View {
         .statusBarHidden()
         .onAppear { engine.warmUp(); engine.setVideoMode(false); engine.zoom(to: 1) }
         .onDisappear { timer?.invalidate() }
+        // The two-minute limit stops a recording by itself; this delivers it (once).
         .onReceive(NotificationCenter.default.publisher(for: .shelfCameraRecordingEnded)) { note in
-            guard recording, let url = note.object as? URL else { return }
+            guard !done, let url = note.object as? URL else { return }
             recording = false
+            busy = false
             timer?.invalidate()
             finish(.video(url))
         }
@@ -311,22 +329,28 @@ struct ShelfCameraScreen: View {
         engine.setVideoMode(on)
     }
 
-    private func shutter() {
+    @MainActor private func shutter() {
         if videoMode {
             if recording {
                 busy = true
                 timer?.invalidate()
                 engine.stopRecording { url in
+                    // nil: the recording had already stopped at the time limit, and arrives by notification.
+                    guard let url else { return }
                     busy = false
                     recording = false
-                    finish(url.map { .video($0) })
+                    finish(.video(url))
                 }
             } else {
-                engine.startRecording()
-                recording = true
-                seconds = 0
-                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                    Task { @MainActor in seconds += 1 }
+                busy = true
+                engine.startRecording { started in
+                    busy = false
+                    guard started else { return }
+                    recording = true
+                    seconds = 0
+                    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                        Task { @MainActor in seconds += 1 }
+                    }
                 }
             }
         } else {
@@ -341,6 +365,8 @@ struct ShelfCameraScreen: View {
     }
 
     private func finish(_ result: CameraPicker.Result?) {
+        guard !done else { return }
+        done = true
         onFinish(result)
     }
 }

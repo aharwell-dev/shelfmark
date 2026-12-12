@@ -595,7 +595,10 @@ final class ScanPipeline {
             if mode == .replace { shelf.objects = nil }
             return
         }
-        guard AppSettings.drawObjects, !allObjects.isEmpty, mode == .replace || shelf.books.isEmpty else { return }
+        guard AppSettings.drawObjects, !allObjects.isEmpty, mode == .replace || shelf.books.isEmpty else {
+            if mode == .replace { shelf.objects = nil }
+            return
+        }
         // Along the shelf in units of photo height, photo after photo, as books are laid out.
         var existing = mode == .append ? (shelf.objects ?? ShelfObjects(units: 0, items: [])) : ShelfObjects(units: 0, items: [])
         var offset = existing.units
