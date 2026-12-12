@@ -185,29 +185,45 @@ function drawingWidth(b) {
   const p = photoOf(b);
   return p && p.pixelHeight > 0 ? w * p.pixelWidth / p.pixelHeight : w * 4;
 }
-/** A book's size in its scan, in units of the photo's height (≈ the shelf opening after framing). */
-function scanHeight(b) {
-  const h = (b.boxY1 ?? 0) - (b.boxY0 ?? 0);
-  return h > 0.01 ? h : null;
+/** A shelf as photographed: its photos side by side, measured in photo-height units. */
+function shelfUnits(shelf) {
+  const photos = all("photo").filter((p) => p.shelfUid === shelf.uid && p.pixelWidth > 0 && p.pixelHeight > 0)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const offset = {}; let units = 0;
+  for (const p of photos) { offset[p.uid] = units; units += p.pixelWidth / p.pixelHeight; }
+  return { offset, units };
 }
-/** One scale for a whole bookcase, so heights and widths stay true to the scan within and across its shelves. */
-function caseScale(shelves, innerW, shelfH) {
-  let k = Infinity;
-  for (const s of shelves) {
-    const list = booksOn(s);
-    if (!list.length) continue;
-    const width = list.reduce((a, b) => a + drawingWidth(b), 0);
-    const tallest = Math.max(...list.map((b) => scanHeight(b) ?? 0), 0.05);
-    k = Math.min(k, innerW / width, (shelfH * 0.94) / tallest);
-  }
-  return Number.isFinite(k) ? k : 1;
+const median = (xs) => { const v = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b); return v.length ? v[Math.floor(v.length / 2)] : null; };
+
+/** Drawn shelf height for a bookcase: the shelves' real proportions as framed in their photos. */
+function caseShelfHeight(shelves, innerW, fallback) {
+  const ratios = shelves.map(shelfUnits).filter((u) => u.units > 0).map((u) => 1 / u.units);
+  const r = median(ratios);
+  return r ? innerW * Math.min(0.5, Math.max(0.12, r)) : (fallback ?? innerW * 0.28);
 }
-/** Drawn height of a book; a book without a measured height takes its shelf's median. */
-function drawnHeight(b, list, k) {
-  const h = scanHeight(b);
-  if (h) return h * k;
-  const known = list.map(scanHeight).filter(Boolean).sort((x, y) => x - y);
-  return (known.length ? known[Math.floor(known.length / 2)] : 0.8) * k;
+
+/** Where each book sits on its shelf, as in the photo: a full shelf spans edge to edge, gaps stay where they are.
+ *  Width and height are both fractions of the shelf opening, so proportions are true. */
+function shelfLayout(shelf, innerW, shelfH) {
+  const list = booksOn(shelf);
+  const { offset, units } = shelfUnits(shelf);
+  const heights = list.map((b) => (b.boxY1 ?? 0) - (b.boxY0 ?? 0)).filter((h) => h > 0.01);
+  const typicalH = median(heights) ?? 0.8;
+  const packed = !(units > 0);
+  const total = packed ? Math.max(list.reduce((a, b) => a + drawingWidth(b), 0), 0.0001) : units;
+  const scale = innerW / total;
+  let cursor = 0;
+  return list.map((b) => {
+    const p = photoOf(b);
+    const h = ((b.boxY1 ?? 0) - (b.boxY0 ?? 0)) > 0.01 ? b.boxY1 - b.boxY0 : typicalH;
+    let x0, x1;
+    if (!packed && p && offset[p.uid] !== undefined) {
+      const aspect = p.pixelWidth / p.pixelHeight;
+      x0 = offset[p.uid] + (b.boxX0 ?? 0) * aspect; x1 = offset[p.uid] + (b.boxX1 ?? 0) * aspect;
+    } else { x0 = cursor; x1 = cursor + drawingWidth(b); }
+    cursor = Math.max(cursor, x1);
+    return { b, left: x0 * scale, width: Math.max((x1 - x0) * scale, 1.5), height: Math.min(h, 1) * shelfH };
+  });
 }
 function shortTitle(t) {
   let s = t || "Unidentified"; const c = s.search(/[:;]/); if (c > 0) s = s.slice(0, c);
@@ -798,27 +814,25 @@ function viewGenre(main, genre) {
 /* ============================================================
    Finder: every bookcase drawn as an elevation, on a zoomable canvas
    ============================================================ */
-function shelfHTML(shelf, bc, k, shelfH, target) {
+function shelfHTML(shelf, bc, innerW, shelfH, target) {
   const list = booksOn(shelf);
   const hot = target && target.shelfUid === shelf.uid;
   return `<div class="shelf ${hot ? "hot" : ""}" style="height:${shelfH}px">
     <span class="num">${shelf.number}</span>
     ${shelf.contentsNote ? `<div class="hatch"><span>${esc(shelf.contentsNote.toUpperCase())}</span></div>` : list.length ? "" : `<div class="empty">shelf ${shelf.number} · not scanned</div>`}
-    ${list.map((b) => {
+    ${shelfLayout(shelf, innerW, shelfH).map(({ b, left, width: w, height: h }) => {
       const hit = target && b.uid === target.uid;
-      // True to the scan: width and height share the bookcase's scale; very thin books stay visible.
-      const w = Math.max(drawingWidth(b) * k, 1.5), h = drawnHeight(b, list, k);
-      return `<div style="position:relative;display:flex;align-items:flex-end;${hit ? "z-index:4" : ""}">${spine(b, w, h, { cls: hit ? "hit" : "" })}${hit ? `<div class="ring"></div><div class="flag" style="bottom:${h + 6}px"><b>${address(b)}</b><i></i><u></u></div>` : ""}</div>`;
+      return `<div style="position:absolute;bottom:0;left:${left.toFixed(2)}px;display:flex;align-items:flex-end;${hit ? "z-index:4" : ""}">${spine(b, w, h, { cls: hit ? "hit" : "" })}${hit ? `<div class="ring"></div><div class="flag" style="bottom:${h + 6}px"><b>${address(b)}</b><i></i><u></u></div>` : ""}</div>`;
     }).join("")}</div>`;
 }
 
 function caseHTML(bc, target, { caseW = 300, shelfH = 78 } = {}) {
   const shelves = shelvesOf(bc);
-  const k = caseScale(shelves, caseW - 12, shelfH);
+  const sh = caseShelfHeight(shelves, caseW, shelfH);
   const hot = target && caseOf(shelfOf(target))?.uid === bc.uid;
   return `<div class="case ${hot ? "hot" : ""} ${target && !hot ? "dim" : ""}" data-case="${bc.uid}">
     <h3 data-fullcase="${bc.uid}" title="Open the whole bookcase"><span class="code">${esc(bc.code)}</span><div><small>${esc(bc.name)}</small></div><span class="muted" style="font-size:13px">⤢</span></h3>
-    <div class="carcass ${target ? "dimbooks" : ""}" style="width:${caseW + 16}px">${shelves.map((s) => shelfHTML(s, bc, k, shelfH, target)).join("")}</div></div>`;
+    <div class="carcass ${target ? "dimbooks" : ""}" style="width:${caseW + 16}px">${shelves.map((s) => shelfHTML(s, bc, caseW, sh, target)).join("")}</div></div>`;
 }
 
 function casesHTML(list, target, opts = {}) {
