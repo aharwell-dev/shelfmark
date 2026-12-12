@@ -21,7 +21,7 @@ struct FindingAidView: View {
     @State private var targetFrame: CGRect?
     @State private var wantsFocus = true
 
-    enum Mode: String, CaseIterable, Identifiable { case plan = "Plan", photo = "Photo"; var id: String { rawValue } }
+    enum Mode: String, CaseIterable, Identifiable { case plan = "Elevation", photo = "Photo"; var id: String { rawValue } }
 
     private var target: Book? { router.highlighted }
     private let minZoom: CGFloat = 0.3
@@ -118,7 +118,7 @@ struct FindingAidView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    // MARK: Plan (elevation)
+    // MARK: Elevation
 
     private var planView: some View {
         ZoomableScrollView(zoom: $zoom, minZoom: minZoom, maxZoom: maxZoom,

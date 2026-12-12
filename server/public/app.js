@@ -970,7 +970,7 @@ function viewFinder(main, arg) {
       ${target ? `<div class="target">${spine(target, 12, 46)}<div><div class="t">${esc(target.title || "Unidentified spine")}</div><div class="d">${esc(describe(target))}</div></div>${badge(address(target))}
         <a class="btn small ghost" href="#/book/${target.uid}">Record</a><a class="btn small ghost" href="#/review/${target.shelfUid}/${target.uid}">Review shelf</a><a class="muted" href="#/finder" title="Clear">✕</a></div>` : ""}
       <div class="spacer"></div>
-      <div class="seg"><button data-fmode="plan" class="${mode === "plan" ? "on" : ""}">Plan</button><button data-fmode="photo" class="${mode === "photo" ? "on" : ""}" ${target ? "" : "disabled"}>Photo</button></div>
+      <div class="seg"><button data-fmode="plan" class="${mode === "plan" ? "on" : ""}">Elevation</button><button data-fmode="photo" class="${mode === "photo" ? "on" : ""}" ${target ? "" : "disabled"}>Photo</button></div>
     </div>
     ${mode === "plan" ? `<div class="canvas" id="canvas"><div class="stage" id="stage">${cases().length ? layoutHTML(target) : `<p class="muted" style="padding:60px">No bookcases yet.</p>`}</div>${zoomCtl}</div>`
       : `<div class="photoview">${photoFinderHTML(target)}</div>`}

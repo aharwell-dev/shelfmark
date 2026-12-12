@@ -12,8 +12,9 @@ struct ScanView: View {
     @Query(sort: \Bookcase.sortOrder) private var bookcases: [Bookcase]
     @Query(sort: \Room.sortOrder) private var rooms: [Room]
 
-    /// The room whose bookcases are offered (nil: all rooms). Starts at the room open in Library.
+    /// The room whose bookcases are offered. Starts at the room open in Library.
     @State private var scanRoom: Room?
+    @State private var scanCluster: Cluster?
     @State private var selectedCase: Bookcase?
     @State private var selectedShelf: Shelf?
     @State private var saveMode: SaveMode = .replace
@@ -31,16 +32,22 @@ struct ScanView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     if !queue.jobs.isEmpty { queueSection }
-                    step(1, "Choose a bookcase")
-                    if rooms.count > 1 { roomMenu }
-                    caseChips
-
-                    if let bookcase = selectedCase {
-                        step(2, "Tap the shelf you're scanning")
+                    step(1, "Select a room")
+                    roomChips
+                    if let room = activeRoom {
+                        step(2, "Select a cluster")
+                        clusterChips(room)
+                    }
+                    if activeCluster != nil {
+                        step(3, "Select the bookcase, or add one")
+                        caseChips
+                    }
+                    if let bookcase = selectedCase, activeCluster != nil {
+                        step(4, "Tap the shelf you're scanning")
                         BookcasePicker(bookcase: bookcase, selected: $selectedShelf)
 
                         if let shelf = selectedShelf {
-                            step(3, "Capture shelf \(shelf.label)")
+                            step(5, "Capture shelf \(shelf.label)")
                             captureControls(shelf)
                         }
                     }
@@ -53,6 +60,7 @@ struct ScanView: View {
             .sheet(isPresented: $showNewCase) {
                 BookcaseEditor(bookcase: nil, nextOrder: bookcases.count,
                                preset: newCasePreset) { created in
+                    if let c = created.cluster { scanRoom = c.room; scanCluster = c }
                     selectedCase = created
                     selectedShelf = created.orderedShelves.first
                 }
@@ -96,13 +104,17 @@ struct ScanView: View {
             } message: { Text(loadError ?? "") }
             .onAppear {
                 LibraryLayout.ensureDefault(context)
-                if scanRoom == nil, selectedCase == nil, let room = router.currentRoom, room.modelContext != nil { choose(room: room) }
-                if selectedCase == nil { selectedCase = offeredCases.first }
+                if scanRoom == nil {
+                    // Start in the room open in Library, else the current bookcase's room, else the first room.
+                    let start = [router.currentRoom, selectedCase?.cluster?.room, rooms.first]
+                        .compactMap { $0 }.first { $0.modelContext != nil && !$0.isDeleted }
+                    if let start { choose(room: start) }
+                }
                 if selectedShelf == nil { selectedShelf = selectedCase?.orderedShelves.first }
             }
             // Coming over from a room in Library: start in that room.
             .onChange(of: router.tab) { _, tab in
-                if tab == .scan, let room = router.currentRoom, room.modelContext != nil, room != scanRoom { choose(room: room) }
+                if tab == .scan, let room = alive(router.currentRoom), room != activeRoom { choose(room: room) }
             }
         }
     }
@@ -118,42 +130,76 @@ struct ScanView: View {
         }
     }
 
-    /// Bookcases in the chosen room, or every bookcase.
-    private var offeredCases: [Bookcase] {
-        let all = LibraryLayout.orderedBookcases(rooms, all: bookcases)
-        guard let room = scanRoom, room.modelContext != nil else { return all }
-        return all.filter { $0.cluster?.room == room }
+    private func alive<T: PersistentModel>(_ m: T?) -> T? {
+        guard let m, m.modelContext != nil, !m.isDeleted else { return nil }
+        return m
     }
 
-    /// Where a bookcase added here goes: the selected case's cluster when it is in the chosen room,
-    /// otherwise the chosen room's first cluster.
-    private var newCasePreset: Cluster? {
-        if let c = selectedCase?.cluster, scanRoom == nil || c.room == scanRoom { return c }
-        return scanRoom?.orderedClusters.first
+    private var activeRoom: Room? { alive(scanRoom) }
+    private var activeCluster: Cluster? {
+        guard let c = alive(scanCluster), c.room == activeRoom else { return nil }
+        return c
     }
 
-    private func choose(room: Room?) {
+    /// Bookcases in the chosen cluster.
+    private var offeredCases: [Bookcase] { activeCluster?.orderedBookcases ?? [] }
+
+    /// A bookcase added here goes into the chosen cluster.
+    private var newCasePreset: Cluster? { activeCluster ?? activeRoom?.orderedClusters.first }
+
+    /// Chooses a room, keeping the current cluster and bookcase when they are in it.
+    private func choose(room: Room) {
         scanRoom = room
+        let keep = selectedCase?.cluster.flatMap { $0.room == room ? $0 : nil }
+        choose(cluster: keep ?? room.orderedClusters.first)
+    }
+
+    private func choose(cluster: Cluster?) {
+        scanCluster = cluster
         if let current = selectedCase, offeredCases.contains(where: { $0 === current }) { return }
         selectedCase = offeredCases.first
         selectedShelf = selectedCase?.orderedShelves.first
     }
 
-    private var roomMenu: some View {
-        Menu {
-            Button("All rooms") { withAnimation(.snappy) { choose(room: nil) } }
-            ForEach(rooms) { room in
-                Button(room.name.isEmpty ? "Room" : room.name) { withAnimation(.snappy) { choose(room: room) } }
+    private func chip(_ title: String, detail: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button { withAnimation(.snappy) { action() } } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline).lineLimit(1)
+                Text(detail).font(Theme.mono(10)).lineLimit(1).opacity(0.7)
             }
-        } label: {
-            HStack(spacing: 6) {
-                Text("Room").font(Theme.mono(11, weight: .bold)).foregroundStyle(Theme.inkMuted)
-                Text(scanRoom.map { $0.name.isEmpty ? "Room" : $0.name } ?? "All rooms")
-                    .font(.headline).foregroundStyle(Theme.ink)
-                Image(systemName: "chevron.down").font(.system(size: 12, weight: .heavy)).foregroundStyle(Theme.signal)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(on ? Theme.signal : Theme.panel, in: RoundedRectangle(cornerRadius: 12))
+            .foregroundStyle(on ? Color.black : Theme.ink)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var roomChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(rooms) { room in
+                    chip(room.name.isEmpty ? "Room" : room.name,
+                         detail: "\(room.bookcases.count) case\(room.bookcases.count == 1 ? "" : "s")",
+                         on: activeRoom == room) { choose(room: room) }
+                }
             }
         }
-        .accessibilityLabel("Room: \(scanRoom?.name ?? "All rooms")")
+    }
+
+    private func clusterChips(_ room: Room) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(room.orderedClusters) { cluster in
+                    let n = cluster.orderedBookcases.count
+                    chip(cluster.displayName, detail: n == 0 ? "empty" : "\(n) case\(n == 1 ? "" : "s")",
+                         on: activeCluster == cluster) { choose(cluster: cluster) }
+                }
+                if room.orderedClusters.isEmpty {
+                    Text("No clusters in this room. Add one under Settings › Rooms and bookcases.")
+                        .font(.footnote).foregroundStyle(Theme.inkMuted)
+                }
+            }
+        }
     }
 
     private var caseChips: some View {
@@ -169,10 +215,6 @@ struct ScanView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(bc.code).font(Theme.display(28))
                             Text(bc.name).font(.caption).lineLimit(1)
-                            if rooms.count > 1 || (bc.cluster?.room?.clusters.count ?? 0) > 1 {
-                                Text(bc.cluster?.fullName ?? bc.roomName)
-                                    .font(Theme.mono(9, weight: .bold)).lineLimit(1).opacity(0.7)
-                            }
                         }
                         .frame(width: 96, alignment: .leading)
                         .padding(12)
@@ -381,67 +423,105 @@ struct ScanView: View {
     }
 }
 
-/// A bookcase drawn as an elevation; each shelf is tappable.
+/// A bookcase drawn as an elevation for choosing the shelf to scan: one enclosed case, every
+/// shelf the same compact height and width. Scanned shelves show their books where they stand,
+/// unscanned ones say so, and shelves holding something else are hatched and labelled.
 struct BookcasePicker: View {
     let bookcase: Bookcase
     @Binding var selected: Shelf?
 
+    private let rowHeight: CGFloat = 38
+    private let side: CGFloat = 7
+    private let board: CGFloat = 5
+
     var body: some View {
-        // Laid out once for the whole case, so every shelf is drawn at the same scale.
         let layout = BookcaseLayout(bookcase: bookcase)
-        VStack(spacing: 0) {
-            ForEach(bookcase.orderedShelves) { shelf in
-                Button { withAnimation(.snappy) { selected = shelf } } label: {
-                    HStack(spacing: 10) {
-                        Text("\(shelf.number)")
-                            .font(Theme.mono(13, weight: .bold))
-                            .frame(width: 22)
-                            .foregroundStyle(selected == shelf ? Theme.signal : Theme.inkMuted)
-                        ZStack(alignment: .bottomLeading) {
-                            Rectangle().fill(selected == shelf ? Theme.signalSoft : Color.black.opacity(0.35))
-                            if shelf.holdsNonBooks {
-                                NonBookShelfFill(note: shelf.contentsNote)
-                            } else if shelf.books.isEmpty {
-                                Text("not scanned").font(Theme.mono(11)).foregroundStyle(Theme.inkMuted)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
-                                MiniShelf(spines: layout.spines(on: shelf), layout: layout)
-                            }
-                        }
-                        // The shelf at its real proportions, so a full shelf is drawn full.
-                        .aspectRatio(1 / max(layout.heightRatio, 0.01), contentMode: .fit)
-                        .overlay(Rectangle().stroke(selected == shelf ? Theme.signal : .clear, lineWidth: 2))
-                        .frame(maxWidth: .infinity, maxHeight: 110, alignment: .leading)
-                    }
-                    .padding(.vertical, 5)
-                    .overlay(alignment: .bottom) { Rectangle().fill(Theme.wood).frame(height: 5).padding(.leading, 32) }
+        let shelves = bookcase.orderedShelves
+        HStack(alignment: .top, spacing: 8) {
+            VStack(spacing: board) {
+                ForEach(shelves) { shelf in
+                    Text("\(shelf.number)")
+                        .font(Theme.mono(12, weight: .bold))
+                        .foregroundStyle(selected == shelf ? Theme.signal : Theme.inkMuted)
+                        .frame(width: 18, height: rowHeight)
                 }
-                .buttonStyle(.plain)
+            }
+            .padding(.vertical, side)
+            VStack(spacing: board) {
+                ForEach(shelves) { shelf in
+                    Button { withAnimation(.snappy) { selected = shelf } } label: {
+                        bay(shelf, spines: layout.spines(on: shelf))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Shelf \(shelf.number), \(status(shelf))")
+                    .accessibilityAddTraits(selected == shelf ? .isSelected : [])
+                }
+            }
+            .padding(side)
+            .background(Theme.wood, in: RoundedRectangle(cornerRadius: 3))
+        }
+    }
+
+    private func status(_ shelf: Shelf) -> String {
+        if shelf.holdsNonBooks { return shelf.contentsNote }
+        return shelf.books.isEmpty ? "not scanned" : "\(shelf.books.count) books"
+    }
+
+    private func bay(_ shelf: Shelf, spines: [PlacedSpine]) -> some View {
+        let on = selected == shelf
+        return ZStack(alignment: .bottomLeading) {
+            Rectangle().fill(on ? Theme.signalSoft : Color.black.opacity(0.55))
+            if shelf.holdsNonBooks {
+                GreyHatch(note: shelf.contentsNote)
+            } else if spines.isEmpty {
+                Text("not scanned")
+                    .font(Theme.mono(11))
+                    .foregroundStyle(Theme.inkMuted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { geo in
+                    ZStack(alignment: .bottomLeading) {
+                        ForEach(spines) { placed in
+                            let frame = placed.frame(shelfWidth: geo.size.width, shelfHeight: geo.size.height)
+                            Rectangle()
+                                .fill(Color(UIColor(hex: placed.book.colorHex) ?? .gray))
+                                .frame(width: frame.width, height: frame.height)
+                                .offset(x: frame.minX)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
+                }
             }
         }
-        .padding(10)
-        .background(Theme.wood.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: .infinity)
+        .frame(height: rowHeight)
+        .clipped()
+        .overlay(Rectangle().stroke(on ? Theme.signal : .clear, lineWidth: 2))
+        .contentShape(Rectangle())
     }
 }
 
-/// Spines in proportion and where they stand in the shelf photos, for small previews. `layout`
-/// covers the whole bookcase, and the shelf is scaled as a whole (never distorted) to fit.
-struct MiniShelf: View {
-    let spines: [PlacedSpine]
-    let layout: BookcaseLayout
+/// Light grey hatching with a label, for a shelf that holds something other than books.
+struct GreyHatch: View {
+    let note: String
     var body: some View {
-        GeometryReader { geo in
-            let size = layout.shelfSize(fitting: geo.size)
-            ZStack(alignment: .bottomLeading) {
-                ForEach(spines) { placed in
-                    let frame = placed.frame(shelfWidth: size.width, shelfHeight: size.height)
-                    SpineSwatch(colorHex: placed.book.colorHex, accentHex: placed.book.accentColorHex,
-                                title: placed.book.shortTitle, width: frame.width, height: frame.height, minFont: 3)
-                        .offset(x: frame.minX)
+        ZStack {
+            Canvas { ctx, size in
+                var p = Path()
+                var x: CGFloat = -size.height
+                while x < size.width {
+                    p.move(to: CGPoint(x: x, y: size.height))
+                    p.addLine(to: CGPoint(x: x + size.height, y: 0))
+                    x += 7
                 }
+                ctx.stroke(p, with: .color(Color(white: 0.75).opacity(0.45)), lineWidth: 1)
             }
-            .frame(width: size.width, height: size.height, alignment: .bottomLeading)
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            Text(note.isEmpty ? "NOT BOOKS" : note.uppercased())
+                .font(Theme.mono(10, weight: .bold))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Theme.ground.opacity(0.75), in: Capsule())
         }
     }
 }
