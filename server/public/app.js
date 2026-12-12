@@ -185,6 +185,30 @@ function drawingWidth(b) {
   const p = photoOf(b);
   return p && p.pixelHeight > 0 ? w * p.pixelWidth / p.pixelHeight : w * 4;
 }
+/** A book's size in its scan, in units of the photo's height (≈ the shelf opening after framing). */
+function scanHeight(b) {
+  const h = (b.boxY1 ?? 0) - (b.boxY0 ?? 0);
+  return h > 0.01 ? h : null;
+}
+/** One scale for a whole bookcase, so heights and widths stay true to the scan within and across its shelves. */
+function caseScale(shelves, innerW, shelfH) {
+  let k = Infinity;
+  for (const s of shelves) {
+    const list = booksOn(s);
+    if (!list.length) continue;
+    const width = list.reduce((a, b) => a + drawingWidth(b), 0);
+    const tallest = Math.max(...list.map((b) => scanHeight(b) ?? 0), 0.05);
+    k = Math.min(k, innerW / width, (shelfH * 0.94) / tallest);
+  }
+  return Number.isFinite(k) ? k : 1;
+}
+/** Drawn height of a book; a book without a measured height takes its shelf's median. */
+function drawnHeight(b, list, k) {
+  const h = scanHeight(b);
+  if (h) return h * k;
+  const known = list.map(scanHeight).filter(Boolean).sort((x, y) => x - y);
+  return (known.length ? known[Math.floor(known.length / 2)] : 0.8) * k;
+}
 function shortTitle(t) {
   let s = t || "Unidentified"; const c = s.search(/[:;]/); if (c > 0) s = s.slice(0, c);
   for (const a of ["The ", "A ", "An "]) if (s.startsWith(a) && s.length > a.length + 3) s = s.slice(a.length);
@@ -776,22 +800,21 @@ function viewGenre(main, genre) {
    ============================================================ */
 function shelfHTML(shelf, bc, k, shelfH, target) {
   const list = booksOn(shelf);
-  const tallest = Math.max(...list.map((b) => (b.boxY1 - b.boxY0) || 0), 0.01);
   const hot = target && target.shelfUid === shelf.uid;
   return `<div class="shelf ${hot ? "hot" : ""}" style="height:${shelfH}px">
     <span class="num">${shelf.number}</span>
     ${shelf.contentsNote ? `<div class="hatch"><span>${esc(shelf.contentsNote.toUpperCase())}</span></div>` : list.length ? "" : `<div class="empty">shelf ${shelf.number} · not scanned</div>`}
     ${list.map((b) => {
       const hit = target && b.uid === target.uid;
-      const w = Math.max(drawingWidth(b) * k, 2), h = shelfH * (0.62 + 0.36 * (((b.boxY1 - b.boxY0) || tallest) / tallest));
+      // True to the scan: width and height share the bookcase's scale; very thin books stay visible.
+      const w = Math.max(drawingWidth(b) * k, 1.5), h = drawnHeight(b, list, k);
       return `<div style="position:relative;display:flex;align-items:flex-end;${hit ? "z-index:4" : ""}">${spine(b, w, h, { cls: hit ? "hit" : "" })}${hit ? `<div class="ring"></div><div class="flag" style="bottom:${h + 6}px"><b>${address(b)}</b><i></i><u></u></div>` : ""}</div>`;
     }).join("")}</div>`;
 }
 
 function caseHTML(bc, target, { caseW = 300, shelfH = 78 } = {}) {
   const shelves = shelvesOf(bc);
-  const fullest = Math.max(...shelves.map((s) => booksOn(s).reduce((a, b) => a + drawingWidth(b), 0)), 0.0001);
-  const k = Math.min((caseW - 12) / fullest, 40 / 0.08 * (caseW / 300));
+  const k = caseScale(shelves, caseW - 12, shelfH);
   const hot = target && caseOf(shelfOf(target))?.uid === bc.uid;
   return `<div class="case ${hot ? "hot" : ""} ${target && !hot ? "dim" : ""}" data-case="${bc.uid}">
     <h3 data-fullcase="${bc.uid}" title="Open the whole bookcase"><span class="code">${esc(bc.code)}</span><div><small>${esc(bc.name)}</small></div><span class="muted" style="font-size:13px">⤢</span></h3>
