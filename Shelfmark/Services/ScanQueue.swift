@@ -6,17 +6,19 @@ import UIKit
 @MainActor
 @Observable
 final class ScanJob: Identifiable {
-    let id = UUID()
+    let id: UUID
     let shelfID: PersistentIdentifier
     let shelfLabel: String
     let mode: SaveMode
     let input: ScanInput
     let thumbnail: UIImage?
-    let createdAt = Date()
+    let createdAt: Date
     let pipeline = ScanPipeline()
     var task: Task<Void, Never>?
 
-    init(shelf: Shelf, mode: SaveMode, input: ScanInput) {
+    init(shelf: Shelf, mode: SaveMode, input: ScanInput, id: UUID = UUID(), createdAt: Date = .now) {
+        self.id = id
+        self.createdAt = createdAt
         self.shelfID = shelf.persistentModelID
         self.shelfLabel = shelf.label
         self.mode = mode
@@ -43,12 +45,52 @@ final class ScanJob: Identifiable {
 final class ScanQueue {
     private(set) var jobs: [ScanJob] = []
     let maxConcurrent = 2
+    /// The library the queue is working for; saved with each job so it comes back in the right one.
+    var libraryID = LibraryInfo.defaultID
 
     var readyCount: Int { jobs.filter(\.isReady).count }
     var activeCount: Int { jobs.filter { $0.isRunning || $0.isWaiting }.count }
 
     func enqueue(shelf: Shelf, mode: SaveMode, input: ScanInput) {
-        jobs.append(ScanJob(shelf: shelf, mode: mode, input: input))
+        let job = ScanJob(shelf: shelf, mode: mode, input: input)
+        jobs.append(job)
+        pump()
+        let record = ScanQueueStore.Record(id: job.id, library: libraryID, shelf: shelf.persistentModelID,
+                                           shelfUID: shelf.uid, label: shelf.label, mode: mode.rawValue,
+                                           createdAt: job.createdAt)
+        Task {
+            await ScanQueueStore.write(record, input: input)
+            // Removed (or saved) while its photos were being written: don't leave it behind.
+            if !jobs.contains(where: { $0.id == record.id }) { ScanQueueStore.delete(record.id) }
+        }
+    }
+
+    /// Puts back the scans that were queued when the app last closed (an update, or iOS ending it
+    /// in the background), for the library now open. Each starts again from its photos; sections
+    /// already read come from the reading cache, so Claude isn't asked twice.
+    func restore(context: ModelContext, library: String) {
+        libraryID = library
+        let known = Set(jobs.map(\.id))
+        for (record, input) in ScanQueueStore.load(library: libraryID) where !known.contains(record.id) {
+            // Fetched rather than `context.model(for:)`, which hands back a placeholder for a shelf
+            // deleted since, and touching that traps.
+            var shelf: Shelf?
+            if !record.shelfUID.isEmpty {
+                let uid = record.shelfUID
+                shelf = try? context.fetch(FetchDescriptor<Shelf>(predicate: #Predicate { $0.uid == uid })).first
+            }
+            if shelf == nil {
+                let pid = record.shelf
+                shelf = try? context.fetch(FetchDescriptor<Shelf>(predicate: #Predicate { $0.persistentModelID == pid })).first
+            }
+            guard let shelf, !shelf.isDeleted else {
+                ScanQueueStore.delete(record.id)     // its shelf is gone
+                continue
+            }
+            jobs.append(ScanJob(shelf: shelf, mode: SaveMode(rawValue: record.mode) ?? .replace, input: input,
+                                id: record.id, createdAt: record.createdAt))
+        }
+        jobs.sort { $0.createdAt < $1.createdAt }
         pump()
     }
 
@@ -67,6 +109,7 @@ final class ScanQueue {
     func remove(_ job: ScanJob) {
         job.task?.cancel()
         jobs.removeAll { $0.id == job.id }
+        ScanQueueStore.delete(job.id)
         pump()
     }
 
@@ -107,5 +150,93 @@ private final class BackgroundTaskToken {
         guard id != .invalid else { return }
         UIApplication.shared.endBackgroundTask(id)
         id = .invalid
+    }
+}
+
+/// Queued scans kept on disk (Application Support/ScanQueue/<id>/), so an app update or iOS
+/// closing the app doesn't lose them: the photos as JPEG (or the video file) and a small record.
+enum ScanQueueStore {
+    struct Record: Codable, Sendable {
+        let id: UUID
+        let library: String
+        let shelf: PersistentIdentifier
+        let shelfUID: String
+        let label: String
+        let mode: String
+        let createdAt: Date
+        var photos: [String] = []
+        var video: String?
+        var band: CGRect?
+    }
+
+    static var root: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ScanQueue", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func folder(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+
+    /// Writes the job's photos and record, off the main thread.
+    static func write(_ record: Record, input: ScanInput) async {
+        let dir = folder(record.id)
+        let ok: Bool = await offMain {
+            var saved = record
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                switch input {
+                case .photos(let photos):
+                    for (i, photo) in photos.enumerated() {
+                        guard let data = photo.jpegData(compressionQuality: 0.92) else { continue }
+                        let name = "photo-\(i).jpg"
+                        try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+                        saved.photos.append(name)
+                    }
+                case .video(let url, let band):
+                    let name = "video." + (url.pathExtension.isEmpty ? "mov" : url.pathExtension)
+                    let dest = dir.appendingPathComponent(name)
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.copyItem(at: url, to: dest)
+                    saved.video = name
+                    saved.band = band
+                }
+                // The record goes last: a folder without one is an interrupted write, and is ignored.
+                try JSONEncoder().encode(saved).write(to: dir.appendingPathComponent("job.json"), options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }
+        if !ok { try? FileManager.default.removeItem(at: dir) }
+    }
+
+    /// The saved jobs for a library, oldest first, with their inputs.
+    static func load(library: String) -> [(Record, ScanInput)] {
+        let fm = FileManager.default
+        let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        var out: [(Record, ScanInput)] = []
+        for dir in dirs {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("job.json")),
+                  let record = try? JSONDecoder().decode(Record.self, from: data) else {
+                // No record: a write still going on, or one cut short. Clear it only once it's old.
+                let made = (try? fm.attributesOfItem(atPath: dir.path)[.creationDate] as? Date) ?? .distantPast
+                if made < Date().addingTimeInterval(-600) { try? fm.removeItem(at: dir) }
+                continue
+            }
+            guard record.library == library else { continue }
+            if let video = record.video {
+                out.append((record, .video(dir.appendingPathComponent(video), band: record.band)))
+            } else {
+                let photos = record.photos.compactMap { UIImage(contentsOfFile: dir.appendingPathComponent($0).path) }
+                guard !photos.isEmpty else { try? fm.removeItem(at: dir); continue }
+                out.append((record, .photos(photos)))
+            }
+        }
+        return out.sorted { $0.0.createdAt < $1.0.createdAt }
+    }
+
+    static func delete(_ id: UUID) {
+        try? FileManager.default.removeItem(at: folder(id))
     }
 }

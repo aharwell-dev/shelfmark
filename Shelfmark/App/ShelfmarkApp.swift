@@ -105,6 +105,8 @@ struct RootView: View {
         .background(Theme.ground)
         .task {
             LibraryLayout.ensureDefault(context)
+            // Scans queued when the app last closed (an update, or iOS ending it) start again.
+            queue.restore(context: context, library: LibraryManager.shared.currentID)
             await SyncManager.shared.startAutoSync(context: context)
         }
         .onChange(of: scenePhase) { _, phase in

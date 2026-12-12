@@ -134,6 +134,7 @@ final class LibraryManager {
     func attach(router: Router, queue: ScanQueue) {
         self.router = router
         self.queue = queue
+        queue.libraryID = currentID
     }
 
     /// Why switching away from the current library isn't possible right now, if it isn't.
@@ -222,6 +223,7 @@ final class LibraryManager {
         router?.reset()
         SyncManager.shared.activate(libraryID: id)
         currentID = id
+        queue?.libraryID = id
         persist()
         openCurrent()
     }
