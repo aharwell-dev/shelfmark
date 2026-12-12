@@ -319,6 +319,11 @@ struct BookcaseEditor: View {
     @State private var code = ""
     @State private var clusterID: PersistentIdentifier?
     @State private var shelves = 5
+    @State private var clearing: Shelf?
+    @State private var deleting: Shelf?
+    @State private var refusal: String?
+    @Environment(Router.self) private var router
+    @Environment(ScanQueue.self) private var queue
 
     var body: some View {
         NavigationStack {
@@ -331,6 +336,27 @@ struct BookcaseEditor: View {
                     Stepper("Shelves: \(shelves)", value: $shelves, in: 1...14)
                 } footer: {
                     Text("The code is the first part of every address on this bookcase. Keep it short: A, B, C… or LR1, ST2.")
+                }
+                if let bc = bookcase {
+                    Section {
+                        ForEach(bc.orderedShelves) { shelf in
+                            HStack {
+                                Text("Shelf \(shelf.number)")
+                                Spacer()
+                                Text(shelfSummary(shelf)).font(.caption).foregroundStyle(Theme.inkMuted)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button { ask(delete: shelf) } label: { Label("Delete", systemImage: "trash") }.tint(.red)
+                                if !shelf.books.isEmpty || !shelf.photos.isEmpty || shelf.holdsNonBooks {
+                                    Button { ask(clear: shelf) } label: { Label("Clear", systemImage: "eraser") }.tint(.orange)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Shelves")
+                    } footer: {
+                        Text("Swipe left on a shelf to clear it (its books and photos are removed; the shelf stays) or delete it (the shelves below move up one number).")
+                    }
                 }
                 Section {
                     Picker("Room and cluster", selection: $clusterID) {
@@ -358,6 +384,24 @@ struct BookcaseEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(code.isEmpty) }
             }
+            .confirmationDialog("Clear this shelf?", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }),
+                                titleVisibility: .visible, presenting: clearing) { shelf in
+                Button("Clear shelf \(shelf.label)", role: .destructive) { clearShelf(shelf, context: context, router: router) }
+            } message: { shelf in
+                Text("Its \(shelf.books.count) books and \(shelf.photos.count) photos are removed from the catalog on every device. The empty shelf stays, ready to scan again.")
+            }
+            .confirmationDialog("Delete this shelf?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { shelf in
+                Button("Delete shelf \(shelf.label)", role: .destructive) {
+                    deleteShelf(shelf, context: context, router: router)
+                    if let bc = bookcase { shelves = bc.shelfCount }
+                }
+            } message: { shelf in
+                Text(deleteShelfMessage(shelf))
+            }
+            .alert("Can't change this shelf", isPresented: Binding(get: { refusal != nil }, set: { if !$0 { refusal = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(refusal ?? "") }
             .onAppear {
                 LibraryLayout.ensureDefault(context)
                 if let bc = bookcase {
@@ -370,6 +414,19 @@ struct BookcaseEditor: View {
                 if clusterID == nil { clusterID = (preset ?? rooms.first?.orderedClusters.first)?.persistentModelID }
             }
         }
+    }
+
+    private func shelfSummary(_ shelf: Shelf) -> String {
+        if shelf.holdsNonBooks { return shelf.contentsNote }
+        return shelf.books.isEmpty ? "Empty" : "\(shelf.books.count) book\(shelf.books.count == 1 ? "" : "s")"
+    }
+
+    private func ask(clear shelf: Shelf) {
+        if let reason = shelfEditBlockedReason(shelf, queue: queue, deleting: false) { refusal = reason } else { clearing = shelf }
+    }
+
+    private func ask(delete shelf: Shelf) {
+        if let reason = shelfEditBlockedReason(shelf, queue: queue, deleting: true) { refusal = reason } else { deleting = shelf }
     }
 
     private func save() {

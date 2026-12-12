@@ -290,6 +290,11 @@ struct BookcaseFullView: View {
     @State private var zoom: CGFloat = 1
     @State private var inspected: Book?
     @State private var editingContents: Shelf?
+    @State private var clearing: Shelf?
+    @State private var deleting: Shelf?
+    @State private var refusal: String?
+    @Environment(\.modelContext) private var context
+    @Environment(ScanQueue.self) private var queue
 
     private var z: CGFloat { min(max(zoom, 1), 6) }
 
@@ -333,7 +338,30 @@ struct BookcaseFullView: View {
                 NavigationStack { BookDetailView(book: book) }.presentationDetents([.medium, .large])
             }
             .sheet(item: $editingContents) { ShelfContentsEditor(shelf: $0) }
+            .confirmationDialog("Clear this shelf?", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }),
+                                titleVisibility: .visible, presenting: clearing) { shelf in
+                Button("Clear shelf \(shelf.label)", role: .destructive) { clearShelf(shelf, context: context, router: router) }
+            } message: { shelf in
+                Text("Its \(shelf.books.count) books and \(shelf.photos.count) photos are removed from the catalog on every device. The empty shelf stays, ready to scan again.")
+            }
+            .confirmationDialog("Delete this shelf?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { shelf in
+                Button("Delete shelf \(shelf.label)", role: .destructive) { deleteShelf(shelf, context: context, router: router) }
+            } message: { shelf in
+                Text(deleteShelfMessage(shelf))
+            }
+            .alert("Can't change this shelf", isPresented: Binding(get: { refusal != nil }, set: { if !$0 { refusal = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(refusal ?? "") }
         }
+    }
+
+    private func ask(clear shelf: Shelf) {
+        if let reason = shelfEditBlockedReason(shelf, queue: queue, deleting: false) { refusal = reason } else { clearing = shelf }
+    }
+
+    private func ask(delete shelf: Shelf) {
+        if let reason = shelfEditBlockedReason(shelf, queue: queue, deleting: true) { refusal = reason } else { deleting = shelf }
     }
 
     private func shelfRow(_ shelf: Shelf, width: CGFloat) -> some View {
@@ -357,6 +385,11 @@ struct BookcaseFullView: View {
                         Button { dismiss(); router.reviewShelf = shelf } label: { Label("Review one by one", systemImage: "checkmark.circle") }
                     }
                     Button { editingContents = shelf } label: { Label("Shelf holds something else…", systemImage: "square.dashed") }
+                    Divider()
+                    if !books.isEmpty || !shelf.photos.isEmpty || shelf.holdsNonBooks {
+                        Button(role: .destructive) { ask(clear: shelf) } label: { Label("Clear shelf…", systemImage: "eraser") }
+                    }
+                    Button(role: .destructive) { ask(delete: shelf) } label: { Label("Delete shelf…", systemImage: "trash") }
                 } label: {
                     Image(systemName: "ellipsis.circle").foregroundStyle(Theme.inkMuted)
                 }
@@ -388,6 +421,15 @@ struct BookcaseFullView: View {
             .padding(.bottom, 14)
         }
     }
+}
+
+/// Explains what deleting a shelf does, including how the shelves below it are renumbered.
+@MainActor
+func deleteShelfMessage(_ shelf: Shelf) -> String {
+    let contents = shelf.books.isEmpty ? "The shelf is empty." : "Its \(shelf.books.count) books and photos are removed from the catalog on every device."
+    let below = (shelf.bookcase?.shelves ?? []).filter { $0.number > shelf.number }.count
+    let renumber = below == 0 ? "" : " The \(below) shelf\(below == 1 ? "" : "s") below move up one number, so their books' addresses change (\(shelf.bookcase?.code ?? "")-\(shelf.number + 1)-01 becomes \(shelf.bookcase?.code ?? "")-\(shelf.number)-01)."
+    return contents + renumber
 }
 
 /// Hatched fill with a label, for a shelf holding something other than books.

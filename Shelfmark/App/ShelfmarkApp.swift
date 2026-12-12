@@ -121,6 +121,45 @@ struct RootView: View {
 
 /// Deletes a book, keeps the shelf's numbering continuous, and clears any highlight on it.
 @MainActor
+/// Why a shelf can't be cleared or deleted right now, or nil if it can.
+@MainActor
+func shelfEditBlockedReason(_ shelf: Shelf, queue: ScanQueue, deleting: Bool) -> String? {
+    if queue.jobs.contains(where: { $0.shelfID == shelf.persistentModelID }) {
+        return "A scan of shelf \(shelf.label) is still in progress or waiting for review. Finish or discard it first."
+    }
+    if deleting, let bc = shelf.bookcase, bc.shelves.count <= 1 {
+        return "A bookcase needs at least one shelf. To remove it entirely, delete the bookcase under Settings › Library layout."
+    }
+    return nil
+}
+
+/// Removes a shelf's books, photos and contents note, keeping the empty shelf.
+@MainActor
+func clearShelf(_ shelf: Shelf, context: ModelContext, router: Router) {
+    if router.highlighted?.shelf == shelf { router.highlighted = nil }
+    if router.reviewShelf == shelf { router.reviewShelf = nil }
+    for book in shelf.books { context.delete(book) }
+    for photo in shelf.photos { context.delete(photo) }
+    shelf.contentsNote = ""
+    shelf.lastScanned = nil
+    try? context.save()
+}
+
+/// Deletes a shelf with its books and photos, and renumbers the shelves below it so addresses
+/// stay continuous (shelf 4 becomes shelf 3, and so on).
+@MainActor
+func deleteShelf(_ shelf: Shelf, context: ModelContext, router: Router) {
+    if router.highlighted?.shelf == shelf { router.highlighted = nil }
+    if router.reviewShelf == shelf { router.reviewShelf = nil }
+    let bookcase = shelf.bookcase
+    let number = shelf.number
+    let others = bookcase?.shelves.filter { $0 != shelf } ?? []
+    context.delete(shelf)
+    for s in others where s.number > number { s.number -= 1 }
+    if let bookcase { bookcase.shelfCount = max(others.count, 1) }
+    try? context.save()
+}
+
 func deleteBook(_ book: Book, context: ModelContext, router: Router) {
     if router.highlighted == book { router.highlighted = nil }
     let shelf = book.shelf

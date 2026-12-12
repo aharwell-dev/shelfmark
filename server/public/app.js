@@ -970,9 +970,60 @@ function viewBookcase(main, uid) {
   const n = shelvesOf(bc).reduce((a, s) => a + booksOn(s).length, 0);
   main.innerHTML = `<div class="page wide">
     <div class="topbar"><a class="signal" href="#/finder">‹ Finder</a><h2>${esc(bc.code)} · ${esc(bc.name)}</h2><span class="muted">${n} books${bc.room ? ` · ${esc(bc.room)}` : ""}</span><div class="spacer"></div></div>
-    <div class="canvas" id="canvas"><div class="stage" id="stage">${casesHTML([bc], null, { caseW: 1100, shelfH: 190 })}</div>${zoomCtl}</div></div>`;
+    <div class="canvas" id="canvas"><div class="stage" id="stage">${casesHTML([bc], null, { caseW: 1100, shelfH: 190 })}</div>${zoomCtl}</div>
+    <div class="card" style="margin-top:18px"><div class="label" style="margin-bottom:6px">Shelves</div>
+      ${shelvesOf(bc).map((sh) => {
+        const k = booksOn(sh).length;
+        const photos = all("photo").filter((p) => p.shelfUid === sh.uid).length;
+        const summary = sh.contentsNote ? esc(sh.contentsNote) : k ? `${k} book${k === 1 ? "" : "s"}` : "Empty";
+        return `<div class="librow"><span>Shelf ${sh.number} <span class="muted">· ${summary}</span></span><span class="actions">
+          ${k || photos || sh.contentsNote ? `<button class="btn ghost small" data-act="clear-shelf" data-shelf="${esc(sh.uid)}">Clear</button>` : ""}
+          <button class="btn ghost small" style="color:var(--red)" data-act="delete-shelf" data-shelf="${esc(sh.uid)}">Delete</button></span></div>`;
+      }).join("")}
+      <p class="muted" style="font-size:13px;margin-top:10px">Clear removes a shelf's books and photos and keeps the shelf. Delete removes the shelf; the shelves below move up one number.</p></div></div>`;
   const cv = makeCanvas($("#canvas"), $("#stage"), { min: 0.1, max: 4 });
   requestAnimationFrame(() => cv.fit(false));
+}
+
+/** Removes a shelf's books, photos and contents note, keeping the empty shelf. */
+function clearShelfRecords(shelf) {
+  booksOn(shelf).forEach((b) => removeRecord("book", b.uid));
+  all("photo").filter((p) => p.shelfUid === shelf.uid).forEach((p) => removeRecord("photo", p.uid));
+  update("shelf", shelf.uid, { contentsNote: "", lastScanned: null });
+}
+
+function confirmClearShelf(uid) {
+  const sh = state.records.shelf[uid]; if (!sh) return;
+  const bc = caseOf(sh), k = booksOn(sh).length;
+  modal(`<h3>Clear shelf ${esc(bc?.code)}-${sh.number}?</h3><p class="muted" style="margin-top:6px">Its ${k} book${k === 1 ? "" : "s"} and photos are removed from the catalog on every device. The empty shelf stays, ready to scan again.</p>
+    <div class="foot"><button class="btn ghost" data-close>Cancel</button><button class="btn danger" id="go">Clear shelf</button></div>`, (m, close) => {
+    m.querySelector("#go").addEventListener("click", () => { clearShelfRecords(sh); close(); toast(`Shelf ${bc?.code}-${sh.number} cleared`); });
+  });
+}
+
+function confirmDeleteShelf(uid) {
+  const sh = state.records.shelf[uid]; if (!sh) return;
+  const bc = caseOf(sh); if (!bc) return;
+  const shelves = shelvesOf(bc);
+  if (shelves.length <= 1) {
+    return modal(`<h3>Can't delete the only shelf</h3><p class="muted" style="margin-top:6px">A bookcase needs at least one shelf. To remove the bookcase, delete it on your iPhone under Settings › Library layout.</p>
+      <div class="foot"><button class="btn" data-close>OK</button></div>`);
+  }
+  const k = booksOn(sh).length, below = shelves.filter((x) => x.number > sh.number).length;
+  const msg = (k ? `Its ${k} book${k === 1 ? "" : "s"} and photos are removed from the catalog on every device.` : "The shelf is empty.")
+    + (below ? ` The ${below} shelf${below === 1 ? "" : "s"} below move up one number, so their books' addresses change (${bc.code}-${sh.number + 1}-01 becomes ${bc.code}-${sh.number}-01).` : "");
+  modal(`<h3>Delete shelf ${esc(bc.code)}-${sh.number}?</h3><p class="muted" style="margin-top:6px">${esc(msg)}</p>
+    <div class="foot"><button class="btn ghost" data-close>Cancel</button><button class="btn danger" id="go">Delete shelf</button></div>`, (m, close) => {
+    m.querySelector("#go").addEventListener("click", () => {
+      const n = sh.number;
+      booksOn(sh).forEach((b) => removeRecord("book", b.uid));
+      all("photo").filter((p) => p.shelfUid === sh.uid).forEach((p) => removeRecord("photo", p.uid));
+      removeRecord("shelf", sh.uid);
+      shelves.filter((x) => x.number > n).forEach((x) => update("shelf", x.uid, { number: x.number - 1 }));
+      update("bookcase", bc.uid, { shelfCount: shelves.length - 1 });
+      close(); toast(`Shelf ${bc.code}-${n} deleted`);
+    });
+  });
 }
 
 /* ============================================================
@@ -1468,6 +1519,8 @@ document.addEventListener("click", (e) => {
     case "sync-now": return sync().then(() => toast("Synced"));
     case "signout": return signOut();
     case "switch-library": return switchLibrary(t.dataset.library);
+    case "clear-shelf": return confirmClearShelf(t.dataset.shelf);
+    case "delete-shelf": return confirmDeleteShelf(t.dataset.shelf);
     case "add-library": return go("login");
     case "export": {
       const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), library: state.library?.name, records: state.records }, null, 2)], { type: "application/json" });
