@@ -601,3 +601,43 @@ final class SyncManager {
         return data
     }
 }
+
+/// The research cache shared on the web companion's server, reached with the current library's
+/// connection. Without one, these do nothing.
+enum ServerResearchCache {
+    private static func connection() -> (base: String, token: String)? {
+        let id = UserDefaults.standard.string(forKey: "currentLibraryID") ?? LibraryInfo.defaultID
+        let suffix = id == LibraryInfo.defaultID ? "" : ".\(id)"
+        let base = UserDefaults.standard.string(forKey: "syncServerURL" + suffix) ?? ""
+        let token = KeychainStore.get("sync-token" + suffix) ?? ""
+        guard !base.isEmpty, !token.isEmpty else { return nil }
+        return (base.hasSuffix("/") ? String(base.dropLast()) : base, token)
+    }
+
+    static func get(_ key: String) async -> CatalogRecord? {
+        guard let conn = connection(),
+              var c = URLComponents(string: conn.base + "/api/research-cache") else { return nil }
+        c.queryItems = [URLQueryItem(name: "key", value: key)]
+        guard let url = c.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization")
+        guard let result = try? await URLSession.shared.data(for: req),
+              (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let data = result.0
+        struct Envelope: Decodable { let record: CachedRecord }
+        guard let record = (try? JSONDecoder().decode(Envelope.self, from: data))?.record.record,
+              !record.title.isEmpty else { return nil }
+        return record
+    }
+
+    static func put(_ key: String, record: CatalogRecord) async {
+        guard let conn = connection(), let url = URL(string: conn.base + "/api/research-cache") else { return }
+        struct Body: Encodable { let key: String; let record: CachedRecord }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONEncoder().encode(Body(key: key, record: CachedRecord(record)))
+        _ = try? await URLSession.shared.data(for: req)
+    }
+}

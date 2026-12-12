@@ -26,6 +26,8 @@ final class ScanJob: Identifiable {
         } else {
             self.thumbnail = nil
         }
+        // A rescan that replaces the shelf can keep the books it finds again.
+        if mode == .replace { pipeline.known = KnownBook.onShelf(shelf) }
     }
 
     var isRunning: Bool { task != nil && !pipeline.stage.isFinished }

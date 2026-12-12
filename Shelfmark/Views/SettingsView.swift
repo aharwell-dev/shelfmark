@@ -12,7 +12,8 @@ struct SettingsView: View {
 
     @State private var apiKey = AppSettings.apiKey
     @State private var model = AppSettings.model
-    @State private var effort = AppSettings.effort
+    @State private var fastModel = AppSettings.fastModel
+    @State private var effort = AppSettings.effort == "low" ? "medium" : AppSettings.effort
     @State private var exportURL: URL?
     @State private var recataloging = false
     @State private var recatalogProgress = 0
@@ -66,16 +67,28 @@ struct SettingsView: View {
                         .font(Theme.mono(14))
                         .textInputAutocapitalization(.never)
                         .onChange(of: model) { _, v in AppSettings.model = v }
-                    Picker("Effort", selection: $effort) {
-                        Text("Low (fast)").tag("low")
+                    Picker("Careful re-reading", selection: $effort) {
                         Text("Medium").tag("medium")
                         Text("High (most accurate)").tag("high")
                     }
                     .onChange(of: effort) { _, v in AppSettings.effort = v }
+                    LabeledContent("Simple tasks") {
+                        TextField("Model", text: $fastModel)
+                            .font(Theme.mono(14))
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: fastModel) { _, v in AppSettings.fastModel = v }
+                    }
+                    NavigationLink {
+                        UsageView()
+                    } label: {
+                        Label("Claude usage and cost", systemImage: "gauge.with.dots.needle.33percent")
+                    }
                 } header: {
                     Text("Spine recognition (Claude)")
                 } footer: {
-                    Text("Shelf photos are sent to the Claude API to identify spines. Your key is stored in the iOS Keychain on this device only.")
+                    Text("Shelf photos are sent to the Claude API to identify spines. Each part of a shelf is read quickly first; only spines Claude is unsure of are read again, closer, at the effort chosen here. Bookcase descriptions, class numbers and Ask use the simple-task model. Your key is stored in the iOS Keychain on this device only.")
                 }
 
                 Section {
@@ -562,5 +575,103 @@ struct WebCompanionSection: View {
         } message: {
             Text("Your catalog stays on this iPhone. The copy on the server is kept until you delete it there.")
         }
+    }
+}
+
+/// Tokens and approximate cost of Claude requests made from this iPhone, by month and feature.
+struct UsageView: View {
+    private enum Period: String, CaseIterable, Identifiable {
+        case thisMonth = "This month", lastMonth = "Last month", allTime = "All time"
+        var id: String { rawValue }
+    }
+
+    @State private var period: Period = .thisMonth
+    @State private var store = UsageMeter.shared.snapshot()
+    @State private var confirmReset = false
+
+    private var months: [String] {
+        let now = Date()
+        switch period {
+        case .thisMonth: return [UsageMeter.monthKey(now)]
+        case .lastMonth:
+            let last = Calendar(identifier: .gregorian).date(byAdding: .month, value: -1, to: now) ?? now
+            return [UsageMeter.monthKey(last)]
+        case .allTime: return Array(store.months.keys)
+        }
+    }
+
+    private var byFeature: [(ClaudeFeature, UsageCounts)] {
+        ClaudeFeature.allCases.compactMap { f in
+            var c = UsageCounts()
+            for m in months { if let x = store.months[m]?[f.rawValue] { c.add(x) } }
+            return c.calls > 0 ? (f, c) : nil
+        }
+    }
+
+    private var total: UsageCounts { byFeature.reduce(into: UsageCounts()) { $0.add($1.1) } }
+
+    private var scans: Int {
+        period == .allTime ? store.scans.values.reduce(0, +) : months.reduce(0) { $0 + (store.scans[$1] ?? 0) }
+    }
+
+    var body: some View {
+        Form {
+            Picker("Period", selection: $period) {
+                ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(Color.clear)
+
+            Section {
+                LabeledContent("Approximate cost", value: dollars(total.cost))
+                LabeledContent("Requests", value: "\(total.calls)")
+                LabeledContent("Tokens", value: tokens(total.tokens))
+                if total.searches > 0 { LabeledContent("Web searches", value: "\(total.searches)") }
+                if scans > 0, let scan = byFeature.first(where: { $0.0 == .scan })?.1 {
+                    LabeledContent("Per shelf scan", value: dollars(scan.cost / Double(scans)))
+                }
+                if let research = byFeature.first(where: { $0.0 == .research })?.1, research.calls > 0 {
+                    LabeledContent("Per catalog research", value: dollars(research.cost / Double(research.calls)))
+                }
+            } footer: {
+                Text("Estimated from published per-token prices; your Anthropic Console shows what is actually billed. Counts requests made from this iPhone only.")
+            }
+
+            if !byFeature.isEmpty {
+                Section("By feature") {
+                    ForEach(byFeature, id: \.0) { item in
+                        let (f, c) = item
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(f.label)
+                                Spacer()
+                                Text(dollars(c.cost)).font(Theme.mono(14))
+                            }
+                            Text("\(c.calls) request\(c.calls == 1 ? "" : "s") · \(tokens(c.input + c.cacheRead + c.cacheWrite)) in · \(tokens(c.output)) out\(c.searches > 0 ? " · \(c.searches) searches" : "")")
+                                .font(.caption)
+                                .foregroundStyle(Theme.inkMuted)
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button("Reset counts", role: .destructive) { confirmReset = true }
+            }
+        }
+        .navigationTitle("Claude usage")
+        .onAppear { store = UsageMeter.shared.snapshot() }
+        .confirmationDialog("Reset the usage counts on this iPhone?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { UsageMeter.shared.reset(); store = UsageMeter.shared.snapshot() }
+        }
+    }
+
+    private func dollars(_ v: Double) -> String {
+        v < 0.01 && v > 0 ? "< $0.01" : String(format: "$%.2f", v)
+    }
+
+    private func tokens(_ n: Int) -> String {
+        n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1_000_000)
+            : n >= 1_000 ? String(format: "%.1fk", Double(n) / 1_000) : "\(n)"
     }
 }

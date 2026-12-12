@@ -6,11 +6,14 @@ struct ClaudeClient {
     private let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
 
     /// Sends a request body and returns the decoded response. Retries rate limits and server errors.
-    func send(_ body: [String: Any], timeout: TimeInterval = 300) async throws -> [String: Any] {
+    func send(_ body: [String: Any], feature: ClaudeFeature, timeout: TimeInterval = 300) async throws -> [String: Any] {
         guard !apiKey.isEmpty else { throw ClaudeError.missingKey }
         var body = body
+        let model = body["model"] as? String ?? ""
         // If a safety classifier declines, let the API retry on a fallback model in the same call.
-        body["fallbacks"] = "default"
+        // Haiku has no server-side fallback, so the parameter is left off for it.
+        let fallback = Self.supportsFallback(model)
+        if fallback { body["fallbacks"] = "default" }
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -18,7 +21,7 @@ struct ClaudeClient {
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
-        request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
+        if fallback { request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         var delay: UInt64 = 2_000_000_000
@@ -28,6 +31,9 @@ struct ClaudeClient {
             if status == 200 {
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     throw ClaudeError.badResponse(String(data: data, encoding: .utf8) ?? "")
+                }
+                if let usage = json["usage"] as? [String: Any] {
+                    UsageMeter.shared.record(feature, model: json["model"] as? String ?? model, usage: usage)
                 }
                 if json["stop_reason"] as? String == "refusal" {
                     let why = (json["stop_details"] as? [String: Any])?["explanation"] as? String
@@ -44,6 +50,9 @@ struct ClaudeClient {
         }
         throw ClaudeError.badResponse("retries exhausted")
     }
+
+    /// Whether the model accepts the server-side refusal fallback.
+    static func supportsFallback(_ model: String) -> Bool { !model.hasPrefix("claude-haiku") }
 
     /// The text of the last text block in a response.
     static func text(of response: [String: Any]) -> String? {
@@ -110,6 +119,10 @@ struct LibrarianService {
     - Title and subtitle as transcribed by LC (sentence case is fine); edition as in the 250 field.
     - Never fabricate an ISBN or LCCN; leave a field empty if you cannot verify it.
     Set found to false only if you cannot identify the book at all.
+
+    Be economical: you have only a few searches. Search the Library of Congress catalog first. As \
+    soon as one catalog record clearly matches the book, stop searching and record it; leave fields \
+    empty rather than searching further for minor details.
     """
 
     private static let recordTool: [String: Any] = [
@@ -178,8 +191,8 @@ struct LibrarianService {
             "system": Self.system,
             "output_config": ["effort": "medium"],
             "tools": [
-                ["type": "web_search_20260209", "name": "web_search", "max_uses": 6],
-                ["type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 4],
+                ["type": "web_search_20260209", "name": "web_search", "max_uses": 3],
+                ["type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 2],
                 Self.recordTool
             ],
             "tool_choice": ["type": "auto"]
@@ -189,7 +202,7 @@ struct LibrarianService {
         for _ in 0..<4 {
             var body = base
             body["messages"] = messages
-            let response = try await client.send(body, timeout: 600)
+            let response = try await client.send(body, feature: .research, timeout: 600)
             let content = response["content"] as? [[String: Any]] ?? []
 
             if let call = content.first(where: { $0["type"] as? String == "tool_use" && $0["name"] as? String == "record_catalog_entry" }),
@@ -294,11 +307,11 @@ struct ClassNumberService {
         var messages: [[String: Any]] = [["role": "user", "content": prompt]]
         for _ in 0..<3 {
             let body: [String: Any] = [
-                "model": AppSettings.model, "max_tokens": 8000, "output_config": ["effort": "low"],
-                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 4], Self.tool],
+                "model": AppSettings.fastModel, "max_tokens": 8000, "output_config": ["effort": "low"],
+                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 2], Self.tool],
                 "tool_choice": ["type": "auto"], "messages": messages
             ]
-            let response = try await ClaudeClient().send(body, timeout: 300)
+            let response = try await ClaudeClient().send(body, feature: .classNumber, timeout: 300)
             let content = response["content"] as? [[String: Any]] ?? []
             if let call = content.first(where: { $0["type"] as? String == "tool_use" && $0["name"] as? String == "record_class_numbers" }),
                let input = call["input"] as? [String: Any] {
@@ -358,10 +371,10 @@ extension LibrarianService {
         for _ in 0..<3 {
             let body: [String: Any] = [
                 "model": AppSettings.model, "max_tokens": 8000, "output_config": ["effort": "medium"],
-                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 5], Self.suggestTool],
+                "tools": [["type": "web_search_20260209", "name": "web_search", "max_uses": 3], Self.suggestTool],
                 "tool_choice": ["type": "auto"], "messages": messages
             ]
-            let response = try await ClaudeClient().send(body, timeout: 300)
+            let response = try await ClaudeClient().send(body, feature: .suggest, timeout: 300)
             let content = response["content"] as? [[String: Any]] ?? []
             if let call = content.first(where: { $0["type"] as? String == "tool_use" && $0["name"] as? String == "record_possible_books" }),
                let input = call["input"] as? [String: Any] {
@@ -428,7 +441,7 @@ struct CoverReader {
                 ]
             ]]
         ]
-        let response = try await ClaudeClient().send(body)
+        let response = try await ClaudeClient().send(body, feature: .cover)
         return try ClaudeClient.decode(Result.self, from: response)
     }
 }
@@ -459,7 +472,7 @@ struct CatalogSearchService {
     /// `catalog` is one line per book, numbered from 1; results refer to those numbers.
     func search(_ query: String, catalog: String) async throws -> Result {
         let body: [String: Any] = [
-            "model": AppSettings.model,
+            "model": AppSettings.fastModel,
             "max_tokens": 8000,
             "system": [
                 ["type": "text", "text": """
@@ -478,7 +491,7 @@ struct CatalogSearchService {
             "output_config": ["effort": "low", "format": ["type": "json_schema", "schema": Self.schema]],
             "messages": [["role": "user", "content": query]]
         ]
-        let response = try await ClaudeClient().send(body, timeout: 120)
+        let response = try await ClaudeClient().send(body, feature: .search, timeout: 120)
         return try ClaudeClient.decode(Result.self, from: response)
     }
 }

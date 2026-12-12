@@ -48,6 +48,13 @@ enum AppSettings {
         set { UserDefaults.standard.set(newValue, forKey: "claudeModel") }
     }
 
+    /// Smaller, cheaper model for simple jobs: bookcase descriptions, class-number suggestions and
+    /// interpreting catalog questions. Spine reading and catalog research use `model`.
+    static var fastModel: String {
+        get { UserDefaults.standard.string(forKey: "claudeFastModel") ?? "claude-haiku-5-5" }
+        set { UserDefaults.standard.set(newValue, forKey: "claudeFastModel") }
+    }
+
     /// Reasoning effort for spine identification: low / medium / high.
     static var effort: String {
         get { UserDefaults.standard.string(forKey: "claudeEffort") ?? "medium" }

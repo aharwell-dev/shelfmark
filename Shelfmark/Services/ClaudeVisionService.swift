@@ -15,9 +15,11 @@ struct SpineReading: Codable, Hashable, Sendable {
     var accentColor: String
     var graphicNotes: String
     var confidence: Double
+    /// On a rescan, the number of the previously cataloged book this spine is (nil or 0 when none).
+    var known: Int?
 
     enum CodingKeys: String, CodingKey {
-        case title, authors, publisher, confidence
+        case title, authors, publisher, confidence, known
         case spineText = "spine_text"
         case xStart = "x_start", xEnd = "x_end", yTop = "y_top", yBottom = "y_bottom"
         case primaryColor = "primary_color", accentColor = "accent_color"
@@ -69,7 +71,7 @@ struct ClaudeVisionService {
     as fractions 0–1 of the image width and height, origin at top-left. Adjacent spines should \
     not overlap. Colors are hex like #1A2B3C: primary_color is the dominant spine color, \
     accent_color the most prominent lettering or band color. graphic_notes briefly describes the \
-    design (e.g. "cream spine, red serif caps, black publisher torch at foot"). spine_text is the \
+    design in at most twelve words (e.g. "cream spine, red serif caps, black torch at foot"). spine_text is the \
     literal visible text. confidence is 0–1 for the title/author identification.
 
     Include spines you cannot identify, with title set to an empty string, so the shelf positions \
@@ -95,11 +97,12 @@ struct ClaudeVisionService {
                         "primary_color": ["type": "string"],
                         "accent_color": ["type": "string"],
                         "graphic_notes": ["type": "string"],
-                        "confidence": ["type": "number"]
+                        "confidence": ["type": "number"],
+                        "known": ["type": "integer"]
                     ],
                     "required": ["title", "authors", "spine_text", "publisher", "x_start", "x_end",
                                  "y_top", "y_bottom", "primary_color", "accent_color",
-                                 "graphic_notes", "confidence"],
+                                 "graphic_notes", "confidence", "known"],
                     "additionalProperties": false
                 ]
             ]
@@ -112,17 +115,33 @@ struct ClaudeVisionService {
     ///
     /// `onEvent` is called from a background task for every server event, so the UI can show
     /// that the request is alive, what Claude is examining, and each title as it is written.
-    func readSpines(jpeg: Data, ocrHints: [String],
+    ///
+    /// `effort` overrides the setting (scans read each section at low effort first, then re-read
+    /// only uncertain spines more carefully). `known` lists books previously cataloged on the
+    /// shelf, so a spine that is one of them can be matched instead of identified afresh.
+    /// `closeUp` tells Claude the image is an enlarged part of the shelf.
+    func readSpines(jpeg: Data, ocrHints: [String], effort: String? = nil, known: [String] = [],
+                    closeUp: Bool = false,
                     onEvent: @escaping @Sendable (SpineStreamEvent) -> Void = { _ in }) async throws -> [SpineReading] {
         guard !apiKey.isEmpty else { throw ClaudeError.missingKey }
 
-        var userText = "Identify every book spine in this shelf photo, left to right."
+        var userText = closeUp
+            ? "This is an enlarged part of a shelf photo, shown so that hard-to-read spines can be read carefully. Identify every book spine in it, left to right."
+            : "Identify every book spine in this shelf photo, left to right."
         if !ocrHints.isEmpty {
             userText += "\n\nOn-device OCR found these text fragments (roughly left to right; may contain errors):\n"
             userText += ocrHints.prefix(160).joined(separator: " · ")
         }
+        if known.isEmpty {
+            userText += "\n\nSet known to 0 for every spine."
+        } else {
+            userText += "\n\nThese books were cataloged on this shelf before, left to right. When a spine is clearly one of them, "
+            userText += "set known to its number and keep spine_text and graphic_notes short; otherwise set known to 0.\n"
+            userText += known.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        }
+        let fallback = ClaudeClient.supportsFallback(model)
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "max_tokens": 32000,
             "stream": true,
@@ -130,11 +149,9 @@ struct ClaudeVisionService {
             // Summarized thinking costs nothing extra and lets the app show what Claude is examining.
             "thinking": ["type": "adaptive", "display": "summarized"],
             "output_config": [
-                "effort": effort,
+                "effort": effort ?? self.effort,
                 "format": ["type": "json_schema", "schema": Self.schema]
             ],
-            // If a safety classifier declines, let the API retry on a fallback model in the same call.
-            "fallbacks": "default",
             "messages": [[
                 "role": "user",
                 "content": [
@@ -145,6 +162,8 @@ struct ClaudeVisionService {
                 ]
             ]]
         ]
+        // If a safety classifier declines, let the API retry on a fallback model in the same call.
+        if fallback { body["fallbacks"] = "default" }
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -155,7 +174,7 @@ struct ClaudeVisionService {
         request.setValue("text/event-stream", forHTTPHeaderField: "accept")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
-        request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
+        if fallback { request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         onEvent(.uploading(bytes: jpeg.count))
@@ -168,6 +187,9 @@ struct ClaudeVisionService {
         var refusalExplanation: String?
         var lastTitleCount = 0
         var lastThoughtEmit = Date.distantPast
+        var usage: [String: Any] = [:]
+        var servedModel = model
+        defer { if !usage.isEmpty { UsageMeter.shared.record(.scan, model: servedModel, usage: usage) } }
 
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
@@ -199,7 +221,12 @@ struct ClaudeVisionService {
                 let block = event["content_block"] as? [String: Any] ?? [:]
                 if block["type"] as? String == "fallback" { onEvent(.fellBack) }
                 if block["type"] as? String == "text" && text.isEmpty { onEvent(.writing(titles: [])) }
+            case "message_start":
+                let message = event["message"] as? [String: Any] ?? [:]
+                if let m = message["model"] as? String { servedModel = m }
+                usage.merge(message["usage"] as? [String: Any] ?? [:]) { $1 }
             case "message_delta":
+                usage.merge(event["usage"] as? [String: Any] ?? [:]) { $1 }
                 let delta = event["delta"] as? [String: Any] ?? [:]
                 if let reason = delta["stop_reason"] as? String { stopReason = reason }
                 if let details = delta["stop_details"] as? [String: Any] {

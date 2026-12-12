@@ -445,6 +445,7 @@ private struct CaseFocusPanel: View {
     @State private var synopsis = ""
     @State private var described: String?
     @State private var describing = false
+    @State private var canDescribe = false
     @State private var inspected: Book?
 
     private struct Trigger: Hashable {
@@ -570,6 +571,15 @@ private struct CaseFocusPanel: View {
                             .font(.caption)
                             .foregroundStyle(Theme.inkMuted)
                     }
+                } else if canDescribe {
+                    Button {
+                        Task { await describe() }
+                    } label: {
+                        Label("Describe with Claude", systemImage: "sparkles").font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.signal)
                 }
             }
         }
@@ -614,28 +624,32 @@ private struct CaseFocusPanel: View {
         return "\(countPhrase(books.count, "book")) · \(books.filter(\.verified).count) confirmed"
     }
 
-    /// The on-device synopsis at once; then Claude's description, from the cache when the case's
-    /// contents haven't changed, or asked for once when an API key is set.
+    /// The on-device synopsis at once, and Claude's description when one is cached for the case's
+    /// current contents. A new description is asked for only when the owner taps Describe.
     private func loadSynopsis() async {
         synopsis = CaseSynopsis.plain(bookcase)
         let request = CaseSynopsis.request(for: bookcase, libraryID: libraryID)
         let store = CaseSynopsisStore.shared
+        describing = false
         if let cached = store.cached(request.key) {
             described = cached
-            describing = false
+            canDescribe = false
             return
         }
         described = nil
-        guard request.worthAsking, !AppSettings.apiKey.isEmpty, !store.hasFailed(request.key) else {
-            describing = false
-            return
-        }
+        canDescribe = request.worthAsking && !AppSettings.apiKey.isEmpty
+    }
+
+    private func describe() async {
+        let request = CaseSynopsis.request(for: bookcase, libraryID: libraryID)
+        let store = CaseSynopsisStore.shared
+        store.forgetFailure(request.key)
         describing = true
         let text = await store.describe(key: request.key, prompt: request.prompt)
-        // A newer load (the case's contents changed) owns the state now.
-        guard !Task.isCancelled else { return }
+        // The panel may show another case, or changed contents, by now.
+        guard CaseSynopsis.request(for: bookcase, libraryID: libraryID).key == request.key else { return }
         describing = false
-        if let text { described = text }
+        if let text { described = text; canDescribe = false }
     }
 }
 
@@ -1006,6 +1020,9 @@ final class CaseSynopsisStore {
 
     func hasFailed(_ key: String) -> Bool { failed.contains(key) }
 
+    /// Lets the owner try again after a failed request.
+    func forgetFailure(_ key: String) { failed.remove(key) }
+
     func describe(key: String, prompt: String) async -> String? {
         if let cached = cached(key) { return cached }
         if failed.contains(key) { return nil }
@@ -1029,14 +1046,14 @@ final class CaseSynopsisStore {
 
     private nonisolated static func ask(_ prompt: String) async -> String? {
         let body: [String: Any] = [
-            "model": AppSettings.model,
+            "model": AppSettings.fastModel,
             "max_tokens": 2000,
             "system": CaseSynopsis.system,
             "output_config": ["effort": "low"],
             "messages": [["role": "user", "content": prompt]]
         ]
         do {
-            let response = try await ClaudeClient().send(body, timeout: 90)
+            let response = try await ClaudeClient().send(body, feature: .synopsis, timeout: 90)
             guard response["stop_reason"] as? String != "max_tokens",
                   let text = ClaudeClient.text(of: response)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !text.isEmpty else { return nil }

@@ -190,8 +190,8 @@ struct CatalogView: View {
         }
     }
 
-    /// Sends the request and the whole catalog to Claude. Books are listed in a stable order so
-    /// the catalog part of the prompt is cached between questions.
+    /// Ranks the whole catalog on the device, then sends Claude the request with the hundred
+    /// likeliest books (or every book, in a small library), listed in a stable order.
     private func askAI() async {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
@@ -199,25 +199,27 @@ struct CatalogView: View {
         aiError = nil
         defer { aiWorking = false }
         let ordered = books.sorted { $0.dateAdded == $1.dateAdded ? $0.title < $1.title : $0.dateAdded < $1.dateAdded }
-        let lines: [String] = ordered.enumerated().map { pair -> String in
-            let b: Book = pair.element
+        let fields: [[String]] = ordered.map { b in
             let titleField: String = [b.title, b.subtitle].filter { !$0.isEmpty }.joined(separator: " : ")
             let imprintField: String = [b.edition, b.publisher].filter { !$0.isEmpty }.joined(separator: ", ")
             let caseName: String = b.shelf?.bookcase?.name ?? ""
-            let fields: [String] = [String(pair.offset + 1), titleField,
-                                    b.authorsText, b.year, b.lcCallNumber,
-                                    b.subjects.joined(separator: "; "),
-                                    imprintField,
-                                    "\(b.address) (\(caseName))",
-                                    b.graphicNotes, b.notes]
-            return fields.joined(separator: " | ")
+            return [titleField, b.authorsText, b.year, b.lcCallNumber,
+                    b.subjects.joined(separator: "; "), imprintField,
+                    "\(b.address) (\(caseName))", b.graphicNotes, b.notes]
+        }
+        let entries = fields.enumerated().map { i, f in
+            LocalSearchRanker.Entry(index: i, text: f.joined(separator: " "), title: f[0], subjects: f[4])
+        }
+        let chosen = await offMain { LocalSearchRanker.top(entries, query: q, limit: 100).sorted() }
+        let lines: [String] = chosen.enumerated().map { n, i in
+            ([String(n + 1)] + fields[i]).joined(separator: " | ")
         }
         let catalog = lines.joined(separator: "\n")
         do {
             let result = try await CatalogSearchService().search(q, catalog: catalog)
             aiInterpretation = result.interpretation
             aiHits = result.results.compactMap { hit in
-                ordered.indices.contains(hit.index - 1) ? AIHit(book: ordered[hit.index - 1], reason: hit.reason) : nil
+                chosen.indices.contains(hit.index - 1) ? AIHit(book: ordered[chosen[hit.index - 1]], reason: hit.reason) : nil
             }
         } catch {
             aiError = error.localizedDescription

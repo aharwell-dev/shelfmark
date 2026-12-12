@@ -5,12 +5,28 @@ import UIKit
 /// A book found during a scan, before it is saved to the catalog.
 struct DraftBook: Identifiable, Hashable {
     let id = UUID()
-    var reading: SpineReading
+    /// Changing what the spine says or its record makes it a new book, not the earlier one.
+    var reading: SpineReading {
+        didSet { if reading.title != oldValue.title || reading.authors != oldValue.authors { existing = nil } }
+    }
     /// Normalized spine bounds in the segment image (top-left origin).
     var box: CGRect
     var measuredColorHex: String?
-    var catalog: CatalogRecord?
+    var catalog: CatalogRecord? {
+        didSet {
+            if catalog?.title != oldValue?.title || catalog?.isbn != oldValue?.isbn
+                || catalog?.lcCallNumber != oldValue?.lcCallNumber { existing = nil }
+        }
+    }
     var include = true
+    /// On a rescan, the book already on the shelf that this spine is. Saving keeps that book and its
+    /// record, and only moves it to its place in the new photo.
+    var existing: PersistentIdentifier?
+
+    init(reading: SpineReading, box: CGRect) {
+        self.reading = reading
+        self.box = box
+    }
 
     var displayTitle: String { catalog?.title.nilIfEmpty ?? reading.title.nilIfEmpty ?? "Unidentified spine" }
     var displayAuthors: String {
@@ -121,6 +137,8 @@ final class ScanPipeline {
 
     private let claude = ClaudeVisionService()
     private let catalog = CatalogService()
+    /// Books already on the shelf (set for a replacing rescan), offered to Claude for matching.
+    var known: [KnownBook] = []
 
     var allBooks: [DraftBook] { segments.flatMap(\.books) }
     var spinesSoFar: Int { tiles.reduce(0) { $0 + $1.titles.count } }
@@ -160,6 +178,7 @@ final class ScanPipeline {
 
     func run(_ input: ScanInput) async {
         reset()
+        UsageMeter.shared.countScan()
         startedAt = .now
         lastActivity = .now
         do {
@@ -192,8 +211,12 @@ final class ScanPipeline {
             detail = "Sending to Claude"
             let perSegment = try await identify(allTiles, segmentCount: images.count)
 
+            // Shared across photos, so overlapping photos can't both claim the same earlier book.
+            var usedKnown = Set<Int>()
             for (s, (image, fromVideo)) in images.enumerated() {
-                let merged = Self.mergeOverlaps(perSegment[s])
+                var matched = Self.mergeOverlaps(perSegment[s])
+                KnownBook.match(&matched, to: known, used: &usedKnown)
+                let merged = matched
                 let (colored, jpeg) = await offMain { () -> ([DraftBook], Data?) in
                     var books = merged
                     for i in books.indices {
@@ -205,6 +228,8 @@ final class ScanPipeline {
                 segments.append(DraftSegment(image: image, jpeg: jpeg, fromVideo: fromVideo, books: colored))
             }
             log("Found \(allBooks.count) spines")
+            let kept = allBooks.filter { $0.existing != nil }.count
+            if kept > 0 { log("\(kept) were already cataloged on this shelf; their records are kept") }
 
             try await catalogAll()
             stage = .review
@@ -226,6 +251,10 @@ final class ScanPipeline {
     private func identify(_ allTiles: [(segment: Int, image: CGImage, x0: CGFloat, x1: CGFloat)],
                           segmentCount: Int) async throws -> [[DraftBook]] {
         let claude = self.claude
+        let knownLines = known.map(\.line)
+        // Each section is read quickly first; only spines Claude is unsure of are read again, closer
+        // and more carefully, at the effort chosen in Settings (at least medium).
+        let careful = AppSettings.effort == "high" ? "high" : "medium"
         var results = Array(repeating: [DraftBook](), count: segmentCount)
         var failures: [String] = []
 
@@ -236,15 +265,32 @@ final class ScanPipeline {
                 group.addTask {
                     do {
                         await self.update(i) { $0.phase = .ocr; $0.startedAt = .now }
-                        let hints = await SpineOCR.recognize(in: tile.image).map(\.text)
-                        await self.update(i, log: "Section \(i + 1): read \(hints.count) text fragments on device") {
-                            $0.ocrFragments = hints.count; $0.phase = .uploading
-                        }
-                        let small = ImageUtils.scaled(tile.image, maxEdge: 2000)
-                        guard let jpeg = ImageUtils.jpegData(small, quality: 0.85) else { return (i, .success([])) }
+                        let readings: [SpineReading]
+                        if let cached = TileReadingCache.shared.lookup(tile.image) {
+                            readings = cached
+                            await self.update(i, log: "Section \(i + 1): same picture as an earlier scan; reused its \(cached.count) spines") { _ in }
+                        } else {
+                            let hints = await SpineOCR.recognize(in: tile.image).map(\.text)
+                            await self.update(i, log: "Section \(i + 1): read \(hints.count) text fragments on device") {
+                                $0.ocrFragments = hints.count; $0.phase = .uploading
+                            }
+                            // About 1.5 megapixels: legible spines at a modest image-token cost.
+                            let small = ImageUtils.scaled(tile.image, maxEdge: 1568)
+                            guard let jpeg = ImageUtils.jpegData(small, quality: 0.85) else { return (i, .success([])) }
 
-                        let readings = try await claude.readSpines(jpeg: jpeg, ocrHints: hints) { event in
-                            Task { @MainActor in self.handle(event, tile: i) }
+                            let first = try await claude.readSpines(jpeg: jpeg, ocrHints: hints, effort: "low", known: knownLines) { event in
+                                Task { @MainActor in self.handle(event, tile: i) }
+                            }
+                            let unsure = first.filter(Self.isUncertain).count
+                            if unsure > 0 {
+                                await self.update(i, log: "Section \(i + 1): reading \(unsure) uncertain spine\(unsure == 1 ? "" : "s") again, closer") { _ in }
+                            }
+                            let checked = await Self.rereadUncertain(first, in: tile.image, claude: claude,
+                                                                     effort: careful, known: knownLines) { event in
+                                if case .heartbeat = event { Task { @MainActor in self.lastActivity = .now } }
+                            }
+                            TileReadingCache.shared.store(tile.image, readings: checked)
+                            readings = checked
                         }
                         let span = tile.x1 - tile.x0
                         let books = readings.map { r in
@@ -285,6 +331,57 @@ final class ScanPipeline {
             warnings.append("\(failures.count) of \(allTiles.count) sections couldn't be read. Books in those parts of the shelf may be missing.")
         }
         return results
+    }
+
+    nonisolated static func isUncertain(_ r: SpineReading) -> Bool { r.title.isEmpty || r.confidence < 0.6 }
+
+    /// Reads the uncertain spines of a section again: each run of neighbouring uncertain spines
+    /// (at most two runs) is cropped from the full-resolution section with a spine's width to
+    /// either side, and read at higher effort. A re-reading replaces the first one where it is
+    /// at least as confident. Failures leave the first reading as it was.
+    nonisolated static func rereadUncertain(_ readings: [SpineReading], in tile: CGImage, claude: ClaudeVisionService,
+                                            effort: String, known: [String],
+                                            onEvent: @escaping @Sendable (SpineStreamEvent) -> Void) async -> [SpineReading] {
+        func lo(_ r: SpineReading) -> Double { min(r.xStart, r.xEnd).clamped01 }
+        func hi(_ r: SpineReading) -> Double { max(r.xStart, r.xEnd).clamped01 }
+        func quality(_ rs: [SpineReading]) -> Double {
+            rs.isEmpty ? 0 : rs.reduce(0) { $0 + ($1.title.isEmpty ? 0 : 0.5) + $1.confidence } / Double(rs.count)
+        }
+        var sorted = readings.sorted { lo($0) < lo($1) }
+        // Runs of uncertain spines, joined when only one sure spine separates them.
+        var runs: [ClosedRange<Int>] = []
+        for i in sorted.indices where isUncertain(sorted[i]) {
+            if let last = runs.last, i - last.upperBound <= 2 { runs[runs.count - 1] = last.lowerBound...i }
+            else { runs.append(i...i) }
+        }
+        guard !runs.isEmpty else { return readings }
+        let chosen = runs.sorted { $0.count > $1.count }.prefix(2).sorted { $0.lowerBound > $1.lowerBound }
+
+        for run in chosen {
+            let x0 = lo(sorted[run.lowerBound]), x1 = sorted[run].map(hi).max() ?? hi(sorted[run.upperBound])
+            let pad = max((x1 - x0) / Double(run.count), 0.02)
+            let cx0 = max(0, x0 - pad), cx1 = min(1, x1 + pad)
+            guard cx1 - cx0 > 0.005,
+                  let crop = ImageUtils.crop(tile, normalized: CGRect(x: cx0, y: 0, width: cx1 - cx0, height: 1)),
+                  let jpeg = ImageUtils.jpegData(ImageUtils.scaled(crop, maxEdge: 2000), quality: 0.85) else { continue }
+            let hints = await SpineOCR.recognize(in: crop).map(\.text)
+            guard let again = try? await claude.readSpines(jpeg: jpeg, ocrHints: hints, effort: effort, known: known,
+                                                           closeUp: true, onEvent: onEvent) else { continue }
+            let span = cx1 - cx0
+            let mapped = again.map { r -> SpineReading in
+                var r = r
+                r.xStart = cx0 + r.xStart.clamped01 * span
+                r.xEnd = cx0 + r.xEnd.clamped01 * span
+                return r
+            }.filter { r in
+                let mid = (r.xStart + r.xEnd) / 2
+                return mid >= x0 && mid <= x1
+            }
+            let before = Array(sorted[run])
+            guard !mapped.isEmpty, quality(mapped) >= quality(before) else { continue }
+            sorted.replaceSubrange(run, with: mapped)
+        }
+        return sorted
     }
 
     private func update(_ tile: Int, log message: String? = nil, _ change: @Sendable (inout TileProgress) -> Void) {
@@ -354,8 +451,9 @@ final class ScanPipeline {
 
     private func catalogAll() async throws {
         stage = .cataloging
+        // Books matched to ones already on the shelf keep their records and aren't looked up.
         let work = segments.enumerated().flatMap { s, seg in seg.books.indices.map { (s, $0) } }
-            .filter { !segments[$0.0].books[$0.1].reading.title.isEmpty }
+            .filter { !segments[$0.0].books[$0.1].reading.title.isEmpty && segments[$0.0].books[$0.1].existing == nil }
         catalogTotal = work.count
         catalogDone = 0
         detail = "Looking up \(work.count) books"
@@ -402,8 +500,10 @@ final class ScanPipeline {
     // MARK: Saving
 
     func save(to shelf: Shelf, mode: SaveMode, context: ModelContext) {
+        // Earlier books that this scan found again are kept, with their records, and moved.
+        let keptIDs = Set(segments.flatMap(\.books).filter(\.include).compactMap(\.existing))
         if mode == .replace {
-            for book in shelf.books { context.delete(book) }
+            for book in shelf.books where !keptIDs.contains(book.persistentModelID) { context.delete(book) }
             for photo in shelf.photos { context.delete(photo) }
         }
         var order = (mode == .append ? (shelf.photos.map(\.order).max() ?? -1) : -1) + 1
@@ -418,6 +518,13 @@ final class ScanPipeline {
 
             for draft in segment.books where draft.include {
                 let r = draft.reading
+                if mode == .replace, let id = draft.existing, let book = context.model(for: id) as? Book, book.shelf == shelf {
+                    book.boxX0 = draft.box.minX; book.boxX1 = draft.box.maxX
+                    book.boxY0 = draft.box.minY; book.boxY1 = draft.box.maxY
+                    book.photo = photo
+                    if let measured = draft.measuredColorHex { book.colorHex = measured }
+                    continue
+                }
                 let book = Book(title: draft.displayTitle == "Unidentified spine" ? "" : draft.displayTitle,
                                 authorsText: draft.displayAuthors,
                                 spineText: r.spineText, graphicNotes: r.graphicNotes,

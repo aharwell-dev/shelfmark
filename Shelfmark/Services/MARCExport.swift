@@ -863,7 +863,8 @@ enum CallNumberAssigner {
     }
 
     /// Works out a proposed number for every option: LC subject precedent for each (concurrently),
-    /// then one Claude call for the options with none.
+    /// then the class number in each remaining heading's LC authority record, and one Claude call
+    /// only for the options still without one.
     static func run(book: BookSnapshot, library: [BookSnapshot]) async -> [CallNumberOption] {
         let headings = optionHeadings(book)
         guard !headings.isEmpty else { return [] }
@@ -892,8 +893,18 @@ enum CallNumberAssigner {
             }
         }
 
-        // No LC or local precedent: ask Claude for class numbers from the schedules, all at once.
-        let missing = headings.indices.filter { precedents[$0] == nil }
+        // No precedent: the class number LC records in the heading's authority record (MARC 053).
+        var authority: [Int: LCAuthority.ClassNumber] = [:]
+        await withTaskGroup(of: (Int, LCAuthority.ClassNumber?).self) { group in
+            for i in headings.indices where precedents[i] == nil {
+                let heading = headings[i]
+                group.addTask { (i, await LCAuthority.classNumber(for: heading)) }
+            }
+            for await (i, found) in group { if let found { authority[i] = found } }
+        }
+
+        // Still nothing: ask Claude for class numbers from the schedules, all at once.
+        let missing = headings.indices.filter { precedents[$0] == nil && authority[$0] == nil }
         var suggested: [Int: String] = [:]
         if !missing.isEmpty {
             let wanted = missing.map { headings[$0] }
@@ -918,6 +929,12 @@ enum CallNumberAssigner {
                 o.number = withWorkmark(assemble(book, key: p.key, mainHeading: main, formCutter: p.formCutter), uid: book.uid, library: library)
                 o.basis = p.basis
                 o.short = p.short
+            } else if let a = authority[i], !LCCallNumber.classKey(a.number).isEmpty {
+                o.number = withWorkmark(assemble(book, key: LCCallNumber.classKey(a.number), mainHeading: main), uid: book.uid, library: library)
+                o.basis = a.isRange
+                    ? "The Library of Congress authority record for \(main) gives the class span beginning \(a.number); the number uses its start."
+                    : "Class number from the Library of Congress authority record for \(main)."
+                o.short = "LC authority"
             } else if let key = suggested[i] {
                 o.number = withWorkmark(assemble(book, key: key, mainHeading: main), uid: book.uid, library: library)
                 o.basis = suggestedBasis

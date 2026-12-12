@@ -178,7 +178,7 @@ struct CatalogService {
 
         var identity = candidates.first
         var researched: CatalogRecord?
-        if identity == nil, deep, let r = try? await LibrarianService().research(clues, partial: CatalogRecord()),
+        if identity == nil, deep, let r = await research(clues, partial: CatalogRecord()),
            MatchCheck.verifies(r, clues) {
             identity = r
             researched = r
@@ -210,10 +210,23 @@ struct CatalogService {
         }
         if record.lcCallNumber.isEmpty, let loc = await locSearch(anchor: anchor) { record.fillGaps(from: loc) }
 
+        // HathiTrust's MARC records, free, before any Claude research.
+        if !record.hasAuthoritativeCallNumber || record.subjects.isEmpty {
+            let hathi = await HathiTrust.lookup(isbns: isbns, lccns: lccns, oclc: record.oclcNumber)
+                .filter { MatchCheck.verifies($0, anchor) }
+            if let best = hathi.first(where: { !$0.lcCallNumber.isEmpty }) ?? hathi.first {
+                if !record.hasAuthoritativeCallNumber, !best.lcCallNumber.isEmpty {
+                    record.lcCallNumber = best.lcCallNumber; record.callNumberSource = best.callNumberSource
+                }
+                record.fillGaps(from: best)
+                if !record.sources.contains("HathiTrust") { record.sources.append("HathiTrust") }
+            }
+        }
+
         // Claude research for a call number or subjects still missing (identity stays fixed).
         if deep, !record.hasAuthoritativeCallNumber || record.subjects.isEmpty {
             let r: CatalogRecord?
-            if let researched { r = researched } else { r = try? await LibrarianService().research(anchor, partial: record) }
+            if let researched { r = researched } else { r = await research(anchor, partial: record) }
             if let r, MatchCheck.verifies(r, anchor) {
                 if !record.hasAuthoritativeCallNumber, !r.lcCallNumber.isEmpty {
                     record.lcCallNumber = r.lcCallNumber; record.callNumberSource = r.callNumberSource
@@ -227,6 +240,15 @@ struct CatalogService {
         if record.authors.isEmpty { record.authors = clues.authors }
         record.normalize()
         return record
+    }
+
+    /// Claude research, through the research cache: a book researched before (on this device, or by
+    /// anyone using the same web companion) is not researched again.
+    private func research(_ clues: BookClues, partial: CatalogRecord) async -> CatalogRecord? {
+        if let hit = await ResearchCache.shared.get(clues) { return hit }
+        guard let r = try? await LibrarianService().research(clues, partial: partial) else { return nil }
+        await ResearchCache.shared.put(r, clues: clues)
+        return r
     }
 
     /// Possible books for what the owner knows (title or part of it, author/editor/institution,

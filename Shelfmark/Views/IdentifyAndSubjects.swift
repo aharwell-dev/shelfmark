@@ -149,6 +149,38 @@ struct IdentifyBookView: View {
         status = "Reading the cover…"
         defer { working = false }
         guard let cg = ImageUtils.normalized(image, maxEdge: 2000), let jpeg = ImageUtils.jpegData(cg, quality: 0.85) else { return }
+
+        // On the device first: the ISBN barcode, then the printed title, checked against the free catalogs.
+        let seen = await CoverScanner.read(cg)
+        if !seen.isbn.isEmpty {
+            title = ""; authors = ""; publisher = ""; keywords = ""
+            isbn = seen.isbn
+            await search(deep: false)
+            if !candidates.isEmpty { return }
+            // Nothing for the barcode: keep going with the printed text.
+            working = true; searched = false
+            status = "Reading the cover…"
+        }
+        if let first = seen.lines.first {
+            let printed = seen.lines.joined(separator: " ")
+            let found = await CatalogService().findCandidates(
+                BookClues(title: first, authors: [], publisher: "", spineText: "", designNotes: "",
+                          isbn: "", keywords: seen.lines.dropFirst().prefix(3).joined(separator: " ")),
+                deep: false)
+            let sure = found.filter { MatchCheck.coverage(of: $0.title, in: printed) >= 0.8 }
+            if !sure.isEmpty {
+                title = first
+                keywords = seen.lines.dropFirst().prefix(3).joined(separator: " ")
+                isbn = ""
+                record = nil; chosen = nil
+                candidates = sure + found.filter { c in !sure.contains { $0.title == c.title && $0.isbn == c.isbn } }
+                searched = true
+                status = "Choose the book you have."
+                return
+            }
+        }
+
+        status = "Reading the cover with Claude…"
         do {
             let r = try await CoverReader().identify(jpeg: jpeg)
             title = [r.title, r.subtitle].filter { !$0.isEmpty }.joined(separator: ": ")
@@ -163,12 +195,12 @@ struct IdentifyBookView: View {
     }
 
     /// Lists the possible books for what was entered.
-    private func search() async {
+    private func search(deep: Bool = AppSettings.deepCatalogSearch) async {
         working = true
         record = nil; chosen = nil; candidates = []
-        status = AppSettings.deepCatalogSearch ? "Searching library catalogs, booksellers and the web…" : "Searching library catalogs…"
+        status = deep ? "Searching library catalogs, booksellers and the web…" : "Searching library catalogs…"
         defer { working = false; searched = true }
-        candidates = await CatalogService().findCandidates(clues, deep: AppSettings.deepCatalogSearch)
+        candidates = await CatalogService().findCandidates(clues, deep: deep)
         status = candidates.isEmpty ? nil : "Choose the book you have."
     }
 
